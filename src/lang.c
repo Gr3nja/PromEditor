@@ -70,7 +70,7 @@ const wchar_t *Lang_Apply(HWND edit, CreateLexerFn create, const wchar_t *path)
 
     SendMessageW(edit, SCI_STYLECLEARALL, 0, 0);
     SendMessageW(edit, SCI_STYLESETFORE, STYLE_LINENUMBER, RGB(133, 133, 133));
-    SendMessageW(edit, SCI_STYLESETBACK, STYLE_LINENUMBER, RGB(30, 30, 30));
+    SendMessageW(edit, SCI_STYLESETBACK, STYLE_LINENUMBER, RGB(35, 38, 46));
     SendMessageW(edit, SCI_SETILEXER, 0, (LPARAM)create(lang ? lang->lexer : "null"));
     if (lang)
     {

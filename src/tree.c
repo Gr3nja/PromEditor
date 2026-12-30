@@ -71,12 +71,54 @@ HWND Tree_Create(HWND parent, HINSTANCE inst)
     if (!g_tree)
         return NULL;
     SetWindowTheme(g_tree, L"DarkMode_Explorer", NULL);
-    TreeView_SetBkColor(g_tree, RGB(37, 37, 38));
+    TreeView_SetBkColor(g_tree, RGB(24, 26, 31));
     TreeView_SetTextColor(g_tree, RGB(204, 204, 204));
     SendMessageW(g_tree, WM_SETFONT, (WPARAM)Ui_Font(), TRUE);
     TreeView_SetItemHeight(g_tree, 24);
     TreeView_SetExtendedStyle(g_tree, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
     return g_tree;
+}
+
+int Tree_OpenPath(const wchar_t *folder)
+{
+    wchar_t path[MAX_PATH];
+    const wchar_t *name;
+    HTREEITEM root;
+    DWORD attr;
+    size_t len = wcslen(folder);
+
+    if (!len || len >= MAX_PATH - 2)
+        return 0;
+    wcscpy_s(path, MAX_PATH, folder);
+    /* "C:" alone means the current directory, so test "C:\" */
+    if (path[len - 1] == L':')
+        wcscat_s(path, MAX_PATH, L"\\");
+    attr = GetFileAttributesW(path);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY))
+        return 0;
+    /* drop a trailing backslash before building child paths */
+    len = wcslen(path);
+    if (path[len - 1] == L'\\')
+        path[len - 1] = L'\0';
+
+    TreeView_DeleteAllItems(g_tree);
+    name = wcsrchr(path, L'\\');
+    root = AddItem(TVI_ROOT, name ? name + 1 : path, path, 1);
+    if (!root)
+        return 0;
+    AddChildren(root, path);
+    TreeView_Expand(g_tree, root, TVE_EXPAND);
+    return 1;
+}
+
+const wchar_t *Tree_Folder(void)
+{
+    TVITEMW tv = {0};
+    tv.mask = TVIF_PARAM;
+    tv.hItem = TreeView_GetRoot(g_tree);
+    if (!tv.hItem || !TreeView_GetItem(g_tree, &tv))
+        return L"";
+    return ((Node *)tv.lParam)->path;
 }
 
 int Tree_OpenFolder(HWND parent)
@@ -95,29 +137,7 @@ int Tree_OpenFolder(HWND parent)
     {
         if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path)))
         {
-            if (wcslen(path) < MAX_PATH - 2)
-            {
-                const wchar_t *name = wcsrchr(path, L'\\');
-                HTREEITEM root;
-                TreeView_DeleteAllItems(g_tree);
-                /* drop a trailing backslash ("C:\") before building child paths */
-                if (name && !name[1])
-                    path[wcslen(path) - 1] = L'\0';
-                name = wcsrchr(path, L'\\');
-                root = AddItem(TVI_ROOT, name ? name + 1 : path, path, 1);
-                if (root)
-                {
-                    Node *node;
-                    TVITEMW tv = {0};
-                    tv.mask = TVIF_PARAM;
-                    tv.hItem = root;
-                    TreeView_GetItem(g_tree, &tv);
-                    node = (Node *)tv.lParam;
-                    AddChildren(root, node->path);
-                    TreeView_Expand(g_tree, root, TVE_EXPAND);
-                    ok = 1;
-                }
-            }
+            ok = Tree_OpenPath(path);
             CoTaskMemFree(path);
         }
         IShellItem_Release(item);
