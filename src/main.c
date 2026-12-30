@@ -5,6 +5,9 @@
 #include <wchar.h>
 #include "Scintilla.h"
 #include "SciLexer.h"
+#include "tree.h"
+#include "ui.h"
+#include <uxtheme.h>
 
 typedef void *(__stdcall *CreateLexerFn)(const char *name);
 static HWND g_edit;
@@ -21,11 +24,25 @@ static void SetupEditor(HMODULE lexilla)
     Sci(SCI_SETCODEPAGE, SC_CP_UTF8, 0);
     Sci(SCI_STYLESETFONT, STYLE_DEFAULT, (sptr_t) "Consolas");
     Sci(SCI_STYLESETSIZE, STYLE_DEFAULT, 11);
+    Sci(SCI_STYLESETBACK, STYLE_DEFAULT, RGB(30, 30, 30));
+    Sci(SCI_STYLESETFORE, STYLE_DEFAULT, RGB(212, 212, 212));
     Sci(SCI_STYLECLEARALL, 0, 0);
+    Sci(SCI_STYLESETFORE, STYLE_LINENUMBER, RGB(133, 133, 133));
+    Sci(SCI_STYLESETBACK, STYLE_LINENUMBER, RGB(30, 30, 30));
+    Sci(SCI_SETCARETFORE, RGB(220, 220, 220), 0);
+    Sci(SCI_SETSELBACK, 1, RGB(38, 79, 120));
     Sci(SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
     Sci(SCI_SETMARGINWIDTHN, 0, 48);
     Sci(SCI_SETMARGINCURSORN, 0, SC_CURSORARROW);
     Sci(SCI_SETTABWIDTH, 4, 0);
+    Sci(SCI_SETMARGINLEFT, 0, 8);
+    Sci(SCI_SETEXTRAASCENT, 1, 0);
+    Sci(SCI_SETEXTRADESCENT, 1, 0);
+    Sci(SCI_SETCARETLINEBACK, RGB(42, 42, 42), 0);
+    Sci(SCI_SETCARETLINEVISIBLE, 1, 0);
+    Sci(SCI_SETSCROLLWIDTH, 1, 0);
+    Sci(SCI_SETSCROLLWIDTHTRACKING, 1, 0);
+    SetWindowTheme(g_edit, L"DarkMode_Explorer", NULL);
 
     if (create)
     {
@@ -33,10 +50,10 @@ static void SetupEditor(HMODULE lexilla)
         Sci(SCI_SETKEYWORDS, 0, (sptr_t) "break case char const continue default do double else "
                                          "enum float for if int long return short sizeof static struct switch typedef "
                                          "unsigned void while");
-        Sci(SCI_STYLESETFORE, SCE_C_WORD, RGB(0, 0, 200));
-        Sci(SCI_STYLESETFORE, SCE_C_STRING, RGB(160, 30, 30));
-        Sci(SCI_STYLESETFORE, SCE_C_COMMENT, RGB(0, 128, 0));
-        Sci(SCI_STYLESETFORE, SCE_C_COMMENTLINE, RGB(0, 128, 0));
+        Sci(SCI_STYLESETFORE, SCE_C_WORD, RGB(86, 156, 214));
+        Sci(SCI_STYLESETFORE, SCE_C_STRING, RGB(206, 145, 120));
+        Sci(SCI_STYLESETFORE, SCE_C_COMMENT, RGB(106, 153, 85));
+        Sci(SCI_STYLESETFORE, SCE_C_COMMENTLINE, RGB(106, 153, 85));
     }
 }
 
@@ -46,8 +63,15 @@ enum
     ID_OPEN,
     ID_SAVE,
     ID_SAVEAS,
-    ID_EXIT
+    ID_EXIT,
+    ID_FOLDER,
+    ID_TOGGLE
 };
+
+#define SPLIT 4
+#define STATUS GetSystemMetrics(SM_CYMENU) /* same height as the menu bar */
+static HWND g_tree;
+static int g_treeWidth = 220, g_hasFolder, g_showTree, g_drag;
 
 static HWND g_main;
 static wchar_t g_path[MAX_PATH]; /* empty = untitled */
@@ -209,6 +233,56 @@ static int ConfirmDiscard(void)
     return answer == IDNO;
 }
 
+static void DrawStatus(HWND hwnd)
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT r;
+    wchar_t text[128];
+    sptr_t pos = Sci(SCI_GETCURRENTPOS, 0, 0);
+
+    GetClientRect(hwnd, &r);
+    r.top = r.bottom - STATUS;
+    SetDCBrushColor(dc, RGB(0x82, 0xaf, 0x3c));
+    FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+    swprintf_s(text, ARRAYSIZE(text), L"行 %d、列 %d      %s      %s",
+               (int)Sci(SCI_LINEFROMPOSITION, pos, 0) + 1, (int)Sci(SCI_GETCOLUMN, pos, 0) + 1,
+               g_bom ? L"UTF-8 (BOM)" : L"UTF-8",
+               Sci(SCI_GETEOLMODE, 0, 0) == SC_EOL_LF ? L"LF" : L"CRLF");
+    SelectObject(dc, Ui_Font());
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(20, 20, 20));
+    r.right -= 14;
+    DrawTextW(dc, text, -1, &r, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    EndPaint(hwnd, &ps);
+}
+
+static void Layout(void)
+{
+    RECT r;
+    int left = 0;
+    GetClientRect(g_main, &r);
+    r.bottom -= STATUS;
+    if (g_showTree)
+    {
+        int max = r.right - 100;
+        if (g_treeWidth > max)
+            g_treeWidth = max;
+        if (g_treeWidth < 100)
+            g_treeWidth = 100;
+        MoveWindow(g_tree, 0, 0, g_treeWidth, r.bottom, TRUE);
+        left = g_treeWidth + SPLIT;
+    }
+    ShowWindow(g_tree, g_showTree ? SW_SHOW : SW_HIDE);
+    MoveWindow(g_edit, left, 0, r.right - left, r.bottom, TRUE);
+    InvalidateRect(g_main, NULL, TRUE);
+}
+
+static int OnSplitter(int x)
+{
+    return g_showTree && x >= g_treeWidth && x < g_treeWidth + SPLIT;
+}
+
 static void Command(int id)
 {
     wchar_t path[MAX_PATH] = L"";
@@ -228,6 +302,21 @@ static void Command(int id)
         if (ConfirmDiscard() && AskPath(path, 0))
             LoadDocument(path);
         break;
+    case ID_FOLDER:
+        if (Tree_OpenFolder(g_main))
+        {
+            g_hasFolder = g_showTree = 1;
+            Layout();
+        }
+        break;
+    case ID_TOGGLE:
+        if (!g_hasFolder)
+            break;
+        g_showTree = !g_showTree;
+        Layout();
+        if (!g_showTree)
+            SetFocus(g_edit);
+        break;
     case ID_SAVE:
         Save(0);
         break;
@@ -245,28 +334,89 @@ static HMENU CreateMainMenu(void)
     HMENU bar = CreateMenu(), file = CreatePopupMenu();
     AppendMenuW(file, MF_STRING, ID_NEW, L"新規(&N)\tCtrl+N");
     AppendMenuW(file, MF_STRING, ID_OPEN, L"開く(&O)...\tCtrl+O");
+    AppendMenuW(file, MF_STRING, ID_FOLDER, L"フォルダーを開く(&F)...");
     AppendMenuW(file, MF_STRING, ID_SAVE, L"保存(&S)\tCtrl+S");
     AppendMenuW(file, MF_STRING, ID_SAVEAS, L"名前を付けて保存(&A)...\tCtrl+Shift+S");
     AppendMenuW(file, MF_SEPARATOR, 0, NULL);
     AppendMenuW(file, MF_STRING, ID_EXIT, L"終了(&X)");
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)file, L"ファイル(&F)");
+    file = CreatePopupMenu();
+    AppendMenuW(file, MF_STRING, ID_TOGGLE, L"ファイルツリー(&T)\tCtrl+B");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)file, L"表示(&V)");
     return bar;
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    LRESULT result;
+    if (Ui_MenuMessage(hwnd, msg, wp, lp, &result))
+        return result;
     switch (msg)
     {
+    case WM_PAINT:
+        DrawStatus(hwnd);
+        return 0;
     case WM_COMMAND:
         Command(LOWORD(wp));
         return 0;
     case WM_NOTIFY:
     {
-        UINT code = ((SCNotification *)lp)->nmhdr.code;
-        if (code == SCN_SAVEPOINTLEFT || code == SCN_SAVEPOINTREACHED)
+        NMHDR *hdr = (NMHDR *)lp;
+        if (g_tree && hdr->hwndFrom == g_tree)
+            Tree_Notify(hwnd, hdr);
+        else if (hdr->code == SCN_SAVEPOINTLEFT || hdr->code == SCN_SAVEPOINTREACHED)
             UpdateTitle();
+        else if (hdr->code == SCN_UPDATEUI)
+        {
+            RECT r;
+            GetClientRect(hwnd, &r);
+            r.top = r.bottom - STATUS;
+            InvalidateRect(hwnd, &r, TRUE);
+        }
         return 0;
     }
+    case WM_APP_OPENFILE:
+    {
+        wchar_t *path = (wchar_t *)lp;
+        if (_wcsicmp(path, g_path) && ConfirmDiscard())
+            LoadDocument(path);
+        free(path);
+        SetFocus(g_edit);
+        return 0;
+    }
+    case WM_SETCURSOR:
+    {
+        POINT pt;
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        if ((HWND)wp == hwnd && LOWORD(lp) == HTCLIENT && OnSplitter(pt.x))
+        {
+            SetCursor(LoadCursorW(NULL, IDC_SIZEWE));
+            return TRUE;
+        }
+        break;
+    }
+    case WM_LBUTTONDOWN:
+        if (OnSplitter((short)LOWORD(lp)))
+        {
+            g_drag = 1;
+            SetCapture(hwnd);
+        }
+        return 0;
+    case WM_MOUSEMOVE:
+        if (g_drag)
+        {
+            g_treeWidth = (short)LOWORD(lp);
+            Layout();
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (g_drag)
+            ReleaseCapture();
+        return 0;
+    case WM_CAPTURECHANGED:
+        g_drag = 0;
+        return 0;
     case WM_CLOSE:
         if (ConfirmDiscard())
             DestroyWindow(hwnd);
@@ -274,7 +424,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_QUERYENDSESSION:
         return ConfirmDiscard();
     case WM_SIZE:
-        MoveWindow(g_edit, 0, 0, LOWORD(lp), HIWORD(lp), TRUE);
+        if (g_edit)
+            Layout();
         return 0;
     case WM_SETFOCUS:
         SetFocus(g_edit);
@@ -296,6 +447,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     HACCEL accel;
     ACCEL keys[] = {
         {FCONTROL | FVIRTKEY, 'N', ID_NEW},
+        {FCONTROL | FVIRTKEY, 'B', ID_TOGGLE},
         {FCONTROL | FVIRTKEY, 'O', ID_OPEN},
         {FCONTROL | FVIRTKEY, 'S', ID_SAVE},
         {FCONTROL | FSHIFT | FVIRTKEY, 'S', ID_SAVEAS},
@@ -310,19 +462,28 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc.lpszClassName = L"PromEditorMain";
+    wc.hbrBackground = CreateSolidBrush(RGB(45, 45, 48));
+    Ui_InitDarkMode();
     RegisterClassW(&wc);
 
-    hwnd = CreateWindowExW(0, wc.lpszClassName, L"PromEditor", WS_OVERLAPPEDWINDOW,
+    hwnd = CreateWindowExW(0, wc.lpszClassName, L"PromEditor", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                            CW_USEDEFAULT, CW_USEDEFAULT, 900, 600, NULL, CreateMainMenu(), inst, NULL);
     if (!hwnd)
         return 1;
     g_main = hwnd;
+    Ui_DarkTitleBar(hwnd);
     g_edit = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD | WS_VISIBLE,
                              0, 0, 0, 0, hwnd, NULL, inst, NULL);
     if (!g_edit)
         return 1;
 
     SetupEditor(lex);
+    if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED)))
+        return 1;
+    g_tree = Tree_Create(hwnd, inst);
+    if (!g_tree)
+        return 1;
+    Layout();
     UpdateTitle();
     accel = CreateAcceleratorTableW(keys, ARRAYSIZE(keys));
     ShowWindow(hwnd, show);

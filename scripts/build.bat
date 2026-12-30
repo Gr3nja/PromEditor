@@ -13,7 +13,7 @@ set "SCI=third_party\scintilla"
 set "LEX=third_party\lexilla"
 
 rem --- add new .c files here only ---
-set "SOURCES=src\main.c"
+set "SOURCES=src\main.c src\tree.c src\ui.c"
 
 for %%F in (%SOURCES% %SCI%\win32\scintilla.mak %LEX%\src\lexilla.mak) do if not exist "%%F" (
     echo [ERROR] %%F not found.
@@ -62,7 +62,7 @@ if not exist "%LEX%\bin\Lexilla.dll" (
     popd
 )
 
-cl /nologo /O2 /W3 /utf-8 /DUNICODE /D_UNICODE /I%SCI%\include /I%LEX%\include /Fobuild\ /Febuild\PromEditor.exe %SOURCES% user32.lib comdlg32.lib /link /SUBSYSTEM:WINDOWS
+cl /nologo /O2 /W3 /utf-8 /DUNICODE /D_UNICODE /I%SCI%\include /I%LEX%\include /Fobuild\ /Febuild\PromEditor.exe %SOURCES% user32.lib gdi32.lib comdlg32.lib comctl32.lib ole32.lib uuid.lib uxtheme.lib dwmapi.lib /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
 if errorlevel 1 goto :fail
 copy /y "%SCI%\bin\Scintilla.dll" build\ >nul || goto :fail
 copy /y "%LEX%\bin\Lexilla.dll" build\ >nul || goto :fail
