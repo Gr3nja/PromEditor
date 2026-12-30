@@ -13,7 +13,7 @@ set "SCI=third_party\scintilla"
 set "LEX=third_party\lexilla"
 
 rem --- add new .c files here only ---
-set "SOURCES=src\main.c src\tree.c src\ui.c"
+set "SOURCES=src\main.c src\tree.c src\ui.c src\lang.c"
 
 for %%F in (%SOURCES% %SCI%\win32\scintilla.mak %LEX%\src\lexilla.mak) do if not exist "%%F" (
     echo [ERROR] %%F not found.
@@ -79,5 +79,5 @@ set "EXITCODE=1"
 
 :done
 echo %cmdcmdline% | find /i "/c" >nul
-if not errorlevel 1 if not defined NOPAUSE pause
+if not errorlevel 1 if not "%EXITCODE%"=="0" if not defined NOPAUSE pause
 endlocal & exit /b %EXITCODE%

@@ -28,7 +28,8 @@ static HTREEITEM AddItem(HTREEITEM parent, const wchar_t *name, const wchar_t *p
     in.hParent = parent;
     in.hInsertAfter = TVI_LAST;
     in.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
-    in.item.pszText = (wchar_t *)name;
+    (void)name;
+    in.item.pszText = LPSTR_TEXTCALLBACKW; /* shortened while drawing */
     in.item.lParam = (LPARAM)node;
     in.item.cChildren = isDir;
     return TreeView_InsertItem(g_tree, &in);
@@ -66,7 +67,7 @@ HWND Tree_Create(HWND parent, HINSTANCE inst)
 {
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_TREEVIEW_CLASSES};
     InitCommonControlsEx(&icc);
-    g_tree = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT, 0, 0, 0, 0, parent, NULL, inst, NULL);
+    g_tree = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_NOHSCROLL, 0, 0, 0, 0, parent, NULL, inst, NULL);
     if (!g_tree)
         return NULL;
     SetWindowTheme(g_tree, L"DarkMode_Explorer", NULL);
@@ -74,6 +75,7 @@ HWND Tree_Create(HWND parent, HINSTANCE inst)
     TreeView_SetTextColor(g_tree, RGB(204, 204, 204));
     SendMessageW(g_tree, WM_SETFONT, (WPARAM)Ui_Font(), TRUE);
     TreeView_SetItemHeight(g_tree, 24);
+    TreeView_SetExtendedStyle(g_tree, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
     return g_tree;
 }
 
@@ -143,11 +145,58 @@ static void RequestOpen(HWND parent, HTREEITEM item)
         free(copy);
 }
 
+/* Supply the item text, cut with "..." to fit the visible width */
+static void FitName(TVITEMW *item)
+{
+    const wchar_t *path = ((Node *)item->lParam)->path;
+    const wchar_t *name = wcsrchr(path, L'\\');
+    HTREEITEM up = item->hItem;
+    RECT visible;
+    SIZE size;
+    HDC dc;
+    HGDIOBJ old;
+    int level = 0, room, fit = 0, len;
+
+    name = name ? name + 1 : path;
+    wcsncpy_s(item->pszText, item->cchTextMax, name, _TRUNCATE);
+    while ((up = TreeView_GetParent(g_tree, up)) != NULL)
+        level++;
+    if (GetWindowRgnBox(g_tree, &visible) == ERROR)
+        return;
+    room = visible.right - (level + 1) * (int)TreeView_GetIndent(g_tree) - 12;
+    if (room < 0)
+        room = 0;
+
+    len = (int)wcslen(item->pszText);
+    dc = GetDC(g_tree);
+    old = SelectObject(dc, Ui_Font());
+    GetTextExtentPoint32W(dc, item->pszText, len, &size);
+    if (size.cx > room)
+    {
+        SIZE dots;
+        GetTextExtentPoint32W(dc, L"...", 3, &dots);
+        GetTextExtentExPointW(dc, item->pszText, len,
+                              room > dots.cx ? room - dots.cx : 0, &fit, NULL, &size);
+        if (fit > item->cchTextMax - 4)
+            fit = item->cchTextMax - 4;
+        if (fit >= 0)
+            wcscpy_s(item->pszText + fit, item->cchTextMax - fit, L"...");
+    }
+    SelectObject(dc, old);
+    ReleaseDC(g_tree, dc);
+}
+
 void Tree_Notify(HWND parent, NMHDR *hdr)
 {
     NMTREEVIEWW *tv = (NMTREEVIEWW *)hdr;
 
-    if (hdr->code == TVN_DELETEITEMW)
+    if (hdr->code == TVN_GETDISPINFOW)
+    {
+        TVITEMW *item = &((NMTVDISPINFOW *)hdr)->item;
+        if (item->mask & TVIF_TEXT)
+            FitName(item);
+    }
+    else if (hdr->code == TVN_DELETEITEMW)
     {
         free((void *)tv->itemOld.lParam);
     }
@@ -167,7 +216,7 @@ void Tree_Notify(HWND parent, NMHDR *hdr)
         GetCursorPos(&hit.pt);
         ScreenToClient(g_tree, &hit.pt);
         TreeView_HitTest(g_tree, &hit);
-        if (hit.flags & TVHT_ONITEM)
+        if (hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT | TVHT_ONITEMINDENT))
             RequestOpen(parent, hit.hItem);
     }
     else if (hdr->code == NM_RETURN)

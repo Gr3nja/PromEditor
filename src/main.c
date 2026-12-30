@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <commctrl.h>
 #include <commdlg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,29 +7,75 @@
 #include "Scintilla.h"
 #include "SciLexer.h"
 #include "tree.h"
+#include "lang.h"
 #include "ui.h"
 #include <uxtheme.h>
 
-typedef void *(__stdcall *CreateLexerFn)(const char *name);
 static HWND g_edit;
+static CreateLexerFn g_create;
+static const wchar_t *g_lang;
 
 static sptr_t Sci(UINT msg, uptr_t w, sptr_t l)
 {
     return SendMessageW(g_edit, msg, w, l);
 }
 
+/* Scintilla scrolls by whole lines, so spread each wheel turn over several frames */
+#define SCROLL_TIMER 0x5000
+static LRESULT CALLBACK SmoothScrollProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                         UINT_PTR id, DWORD_PTR data)
+{
+    static int pending, rest;
+
+    if (msg == WM_MOUSEWHEEL && !(GET_KEYSTATE_WPARAM(wp) & (MK_CONTROL | MK_SHIFT)))
+    {
+        UINT per = 3;
+        int lines;
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &per, 0);
+        if (per > 100)
+            per = 20; /* "one screen at a time" setting */
+        rest += GET_WHEEL_DELTA_WPARAM(wp) * (int)per;
+        lines = -(rest / WHEEL_DELTA);
+        rest %= WHEEL_DELTA;
+        if ((lines > 0 && pending < 0) || (lines < 0 && pending > 0))
+            pending = 0;
+        pending += lines;
+        if (pending)
+            SetTimer(hwnd, SCROLL_TIMER, 15, NULL);
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == SCROLL_TIMER)
+    {
+        int step = pending / 4;
+        if (!step)
+            step = pending > 0 ? 1 : pending < 0 ? -1
+                                                 : 0;
+        if (step)
+            SendMessageW(hwnd, SCI_LINESCROLL, 0, step);
+        pending -= step;
+        if (!pending)
+            KillTimer(hwnd, SCROLL_TIMER);
+        return 0;
+    }
+    if (msg == WM_KEYDOWN || msg == WM_LBUTTONDOWN)
+        pending = 0;
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
 static void SetupEditor(HMODULE lexilla)
 {
     CreateLexerFn create = (CreateLexerFn)GetProcAddress(lexilla, "CreateLexer");
+    if (!create)
+        ExitProcess(1);
 
+    Sci(SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DIRECTWRITE, 0);
     Sci(SCI_SETCODEPAGE, SC_CP_UTF8, 0);
+    Sci(SCI_SETLAYOUTCACHE, SC_CACHE_PAGE, 0);
+    SetWindowSubclass(g_edit, SmoothScrollProc, 1, 0);
     Sci(SCI_STYLESETFONT, STYLE_DEFAULT, (sptr_t) "Consolas");
     Sci(SCI_STYLESETSIZE, STYLE_DEFAULT, 11);
     Sci(SCI_STYLESETBACK, STYLE_DEFAULT, RGB(30, 30, 30));
     Sci(SCI_STYLESETFORE, STYLE_DEFAULT, RGB(212, 212, 212));
-    Sci(SCI_STYLECLEARALL, 0, 0);
-    Sci(SCI_STYLESETFORE, STYLE_LINENUMBER, RGB(133, 133, 133));
-    Sci(SCI_STYLESETBACK, STYLE_LINENUMBER, RGB(30, 30, 30));
     Sci(SCI_SETCARETFORE, RGB(220, 220, 220), 0);
     Sci(SCI_SETSELBACK, 1, RGB(38, 79, 120));
     Sci(SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
@@ -42,19 +89,11 @@ static void SetupEditor(HMODULE lexilla)
     Sci(SCI_SETCARETLINEVISIBLE, 1, 0);
     Sci(SCI_SETSCROLLWIDTH, 1, 0);
     Sci(SCI_SETSCROLLWIDTHTRACKING, 1, 0);
+    Sci(SCI_SETVSCROLLBAR, 0, 0);
+    Sci(SCI_SETHSCROLLBAR, 0, 0);
     SetWindowTheme(g_edit, L"DarkMode_Explorer", NULL);
-
-    if (create)
-    {
-        Sci(SCI_SETILEXER, 0, (sptr_t)create("cpp"));
-        Sci(SCI_SETKEYWORDS, 0, (sptr_t) "break case char const continue default do double else "
-                                         "enum float for if int long return short sizeof static struct switch typedef "
-                                         "unsigned void while");
-        Sci(SCI_STYLESETFORE, SCE_C_WORD, RGB(86, 156, 214));
-        Sci(SCI_STYLESETFORE, SCE_C_STRING, RGB(206, 145, 120));
-        Sci(SCI_STYLESETFORE, SCE_C_COMMENT, RGB(106, 153, 85));
-        Sci(SCI_STYLESETFORE, SCE_C_COMMENTLINE, RGB(106, 153, 85));
-    }
+    g_create = create;
+    g_lang = Lang_Apply(g_edit, g_create, L"");
 }
 
 enum
@@ -69,6 +108,7 @@ enum
 };
 
 #define SPLIT 4
+#define TREE_MIN 165                       /* dragging below half of this folds the tree */
 #define STATUS GetSystemMetrics(SM_CYMENU) /* same height as the menu bar */
 static HWND g_tree;
 static int g_treeWidth = 220, g_hasFolder, g_showTree, g_drag;
@@ -112,7 +152,7 @@ static int LoadDocument(const wchar_t *path)
     size_t len;
     int bom;
 
-    f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE)
     {
         Error(L"ファイルを開けません。");
@@ -154,6 +194,7 @@ static int LoadDocument(const wchar_t *path)
     free(data);
     g_bom = bom;
     wcscpy_s(g_path, MAX_PATH, path);
+    g_lang = Lang_Apply(g_edit, g_create, g_path);
     UpdateTitle();
     return 1;
 }
@@ -215,6 +256,7 @@ static int Save(int saveAs)
         return 0;
     }
     wcscpy_s(g_path, MAX_PATH, path);
+    g_lang = Lang_Apply(g_edit, g_create, g_path);
     Sci(SCI_SETSAVEPOINT, 0, 0);
     UpdateTitle();
     return 1;
@@ -236,24 +278,39 @@ static int ConfirmDiscard(void)
 static void DrawStatus(HWND hwnd)
 {
     PAINTSTRUCT ps;
-    HDC dc = BeginPaint(hwnd, &ps);
-    RECT r;
+    HDC screen = BeginPaint(hwnd, &ps), dc;
+    HBITMAP bmp;
+    HGDIOBJ oldBmp, oldFont;
+    RECT client, above, r;
     wchar_t text[128];
     sptr_t pos = Sci(SCI_GETCURRENTPOS, 0, 0);
 
-    GetClientRect(hwnd, &r);
-    r.top = r.bottom - STATUS;
+    GetClientRect(hwnd, &client);
+    above = client;
+    above.bottom -= STATUS;
+    SetDCBrushColor(screen, RGB(45, 45, 48));
+    FillRect(screen, &above, (HBRUSH)GetStockObject(DC_BRUSH));
+
+    SetRect(&r, 0, 0, client.right, STATUS);
+    dc = CreateCompatibleDC(screen);
+    bmp = CreateCompatibleBitmap(screen, r.right, r.bottom);
+    oldBmp = SelectObject(dc, bmp);
     SetDCBrushColor(dc, RGB(0x82, 0xaf, 0x3c));
     FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
-    swprintf_s(text, ARRAYSIZE(text), L"行 %d、列 %d      %s      %s",
+    swprintf_s(text, ARRAYSIZE(text), L"行 %d、列 %d      %s      %s      %s",
                (int)Sci(SCI_LINEFROMPOSITION, pos, 0) + 1, (int)Sci(SCI_GETCOLUMN, pos, 0) + 1,
                g_bom ? L"UTF-8 (BOM)" : L"UTF-8",
-               Sci(SCI_GETEOLMODE, 0, 0) == SC_EOL_LF ? L"LF" : L"CRLF");
-    SelectObject(dc, Ui_Font());
+               Sci(SCI_GETEOLMODE, 0, 0) == SC_EOL_LF ? L"LF" : L"CRLF", g_lang);
+    oldFont = SelectObject(dc, Ui_Font());
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(20, 20, 20));
     r.right -= 14;
     DrawTextW(dc, text, -1, &r, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    BitBlt(screen, 0, above.bottom, client.right, STATUS, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldFont);
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
     EndPaint(hwnd, &ps);
 }
 
@@ -268,19 +325,37 @@ static void Layout(void)
         int max = r.right - 100;
         if (g_treeWidth > max)
             g_treeWidth = max;
-        if (g_treeWidth < 100)
-            g_treeWidth = 100;
-        MoveWindow(g_tree, 0, 0, g_treeWidth, r.bottom, TRUE);
+        if (g_treeWidth < TREE_MIN)
+            g_treeWidth = TREE_MIN;
+        MoveWindow(g_tree, 0, 0, g_treeWidth + GetSystemMetrics(SM_CXVSCROLL), r.bottom, TRUE);
+        SetWindowRgn(g_tree, CreateRectRgn(0, 0, g_treeWidth, r.bottom), FALSE);
+        InvalidateRect(g_tree, NULL, FALSE);
         left = g_treeWidth + SPLIT;
+    }
+    else if (g_hasFolder)
+    {
+        left = SPLIT; /* keep an edge to drag the tree back out */
     }
     ShowWindow(g_tree, g_showTree ? SW_SHOW : SW_HIDE);
     MoveWindow(g_edit, left, 0, r.right - left, r.bottom, TRUE);
-    InvalidateRect(g_main, NULL, TRUE);
+    InvalidateRect(g_main, NULL, FALSE);
 }
 
 static int OnSplitter(int x)
 {
-    return g_showTree && x >= g_treeWidth && x < g_treeWidth + SPLIT;
+    int edge = g_showTree ? g_treeWidth : 0;
+    return g_hasFolder && x >= edge && x < edge + SPLIT;
+}
+
+static void DragTree(int x)
+{
+    int show = x >= TREE_MIN / 2;
+    if (show)
+        g_treeWidth = x;
+    else if (!g_showTree)
+        return;
+    g_showTree = show;
+    Layout();
 }
 
 static void Command(int id)
@@ -296,6 +371,7 @@ static void Command(int id)
         g_bom = 0;
         Sci(SCI_SETEOLMODE, SC_EOL_CRLF, 0);
         SetDocument("", 0);
+        g_lang = Lang_Apply(g_edit, g_create, g_path);
         UpdateTitle();
         break;
     case ID_OPEN:
@@ -353,6 +429,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return result;
     switch (msg)
     {
+    case WM_ERASEBKGND:
+        return 1;
     case WM_PAINT:
         DrawStatus(hwnd);
         return 0;
@@ -371,7 +449,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             RECT r;
             GetClientRect(hwnd, &r);
             r.top = r.bottom - STATUS;
-            InvalidateRect(hwnd, &r, TRUE);
+            InvalidateRect(hwnd, &r, FALSE);
         }
         return 0;
     }
@@ -405,10 +483,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_MOUSEMOVE:
         if (g_drag)
-        {
-            g_treeWidth = (short)LOWORD(lp);
-            Layout();
-        }
+            DragTree((short)LOWORD(lp));
         return 0;
     case WM_LBUTTONUP:
         if (g_drag)
