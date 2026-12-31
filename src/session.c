@@ -58,6 +58,8 @@ void Session_Save(const Session *s)
     Put(tmp, L"tree", L"folder", s->folder);
     PutInt(tmp, L"tree", L"width", s->treeWidth);
     PutInt(tmp, L"tree", L"show", s->showTree);
+    PutInt(tmp, L"view", L"minimap", s->showMinimap);
+    PutInt(tmp, L"view", L"terminal", s->termHeight);
     PutInt(tmp, L"tabs", L"count", s->count);
     PutInt(tmp, L"tabs", L"active", s->active);
     for (i = 0; i < s->count; i++)
@@ -91,6 +93,8 @@ int Session_Load(Session *s)
     GetPrivateProfileStringW(L"tree", L"folder", L"", s->folder, MAX_PATH, file);
     s->treeWidth = Int(file, L"tree", L"width", 220);
     s->showTree = Int(file, L"tree", L"show", 1);
+    s->showMinimap = Int(file, L"view", L"minimap", 1);
+    s->termHeight = Int(file, L"view", L"terminal", 240);
     s->count = Int(file, L"tabs", L"count", 0);
     if (s->count < 0 || s->count > TABS_MAX)
         s->count = 0;

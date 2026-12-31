@@ -94,7 +94,7 @@ void Caption_Paint(HWND hwnd, HDC screen)
     all.bottom = CAPTION;
     bmp = CreateCompatibleBitmap(screen, all.right, CAPTION);
     oldBmp = SelectObject(dc, bmp);
-    SetDCBrushColor(dc, RGB(24, 26, 31));
+    SetDCBrushColor(dc, RGB(16, 18, 22));
     FillRect(dc, &all, (HBRUSH)GetStockObject(DC_BRUSH));
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, GetForegroundWindow() == hwnd ? RGB(220, 220, 220) : RGB(130, 130, 130));

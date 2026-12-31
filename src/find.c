@@ -259,7 +259,7 @@ static LRESULT CALLBACK TopProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         HGDIOBJ old = SelectObject(dc, Ui_Font());
         RECT r;
         GetClientRect(hwnd, &r);
-        Fill(dc, &r, RGB(24, 26, 31));
+        Fill(dc, &r, RGB(16, 18, 22));
         {
             /* rounded box with a thin border */
             HGDIOBJ pen = SelectObject(dc, GetStockObject(DC_PEN));

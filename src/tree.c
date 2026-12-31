@@ -2,11 +2,14 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <shobjidl.h>
+#include <shellapi.h>
 #include <uxtheme.h>
 #include <stdlib.h>
 #include <wchar.h>
 #include "tree.h"
 #include "ui.h"
+#include "tabs.h" /* TABS_H: the header lines up with the tabs */
+#include "find.h" /* WM_APP_FINDBAR: lay out again */
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
@@ -15,9 +18,42 @@ typedef struct
     int isDir;
     wchar_t path[MAX_PATH];
 } Node;
-static HWND g_tree;
+static HWND g_tree, g_head, g_tip;
+static wchar_t g_folder[MAX_PATH]; /* the open folder; it has no item of its own */
+static int g_closed, g_hotButton = -1;
+static int g_near;    /* the mouse is over the tree or its header: show the buttons */
+static int g_hotOpen; /* the mouse is on the "open folder" button */
 
-static HTREEITEM AddItem(HTREEITEM parent, const wchar_t *name, const wchar_t *path, int isDir)
+enum
+{
+    BTN_NEWFILE,
+    BTN_NEWDIR,
+    BTN_REFRESH,
+    BTN_COLLAPSE,
+    BTN_COUNT,
+    BTN_FOLD = BTN_COUNT /* the arrow and the folder name */
+};
+#define BTN_W 24
+static HTREEITEM g_edit; /* the item whose name is being typed */
+static int g_isNew;      /* it was just created by the menu */
+static int g_cancel;
+static wchar_t g_typed[MAX_PATH];
+
+/* a little smaller than the rest of the interface */
+static HFONT TreeFont(void)
+{
+    static HFONT font;
+    if (!font)
+    {
+        LOGFONTW lf;
+        GetObjectW(Ui_Font(), sizeof(lf), &lf);
+        lf.lfHeight = -14;
+        font = CreateFontIndirectW(&lf);
+    }
+    return font;
+}
+
+static HTREEITEM AddItem(HTREEITEM parent, HTREEITEM after, const wchar_t *path, int isDir)
 {
     TVINSERTSTRUCTW in = {0};
     Node *node = (Node *)malloc(sizeof(Node));
@@ -26,9 +62,8 @@ static HTREEITEM AddItem(HTREEITEM parent, const wchar_t *name, const wchar_t *p
     node->isDir = isDir;
     wcscpy_s(node->path, MAX_PATH, path);
     in.hParent = parent;
-    in.hInsertAfter = TVI_LAST;
+    in.hInsertAfter = after;
     in.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
-    (void)name;
     in.item.pszText = LPSTR_TEXTCALLBACKW; /* shortened while drawing */
     in.item.lParam = (LPARAM)node;
     in.item.cChildren = isDir;
@@ -57,24 +92,144 @@ static void AddChildren(HTREEITEM parent, const wchar_t *dir)
                 continue;
             if (_snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\%s", dir, fd.cFileName) < 0)
                 continue;
-            AddItem(parent, fd.cFileName, path, isDir);
+            AddItem(parent, TVI_LAST, path, isDir);
         } while (FindNextFileW(find, &fd));
         FindClose(find);
     }
 }
 
+static void SetNear(int on)
+{
+    if (on != g_near)
+    {
+        g_near = on;
+        InvalidateRect(g_head, NULL, FALSE);
+    }
+}
+
+/* ask to be told when the mouse leaves this window */
+static void WatchMouse(HWND hwnd)
+{
+    TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hwnd, 0};
+    TrackMouseEvent(&track);
+    SetNear(1);
+}
+
+/* moving between the tree and the header must not hide the buttons */
+static void MouseLeft(void)
+{
+    POINT pt;
+    HWND under;
+    GetCursorPos(&pt);
+    under = WindowFromPoint(pt);
+    SetNear(under == g_tree || under == g_head);
+}
+
+/* the "open folder" button, shown while no folder is open */
+static RECT OpenRect(void)
+{
+    RECT r, visible;
+    if (GetWindowRgnBox(g_tree, &visible) == ERROR)
+        GetClientRect(g_tree, &visible);
+    SetRect(&r, 16, 40, visible.right - 16, 70);
+    return r;
+}
+
+static void PaintEmpty(HWND hwnd)
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    HGDIOBJ oldFont = SelectObject(dc, TreeFont()), oldPen, oldBrush;
+    RECT all, button = OpenRect(), text;
+
+    GetClientRect(hwnd, &all);
+    SetDCBrushColor(dc, RGB(24, 26, 31));
+    FillRect(dc, &all, (HBRUSH)GetStockObject(DC_BRUSH));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(145, 149, 160));
+    SetRect(&text, 16, 8, button.right, 30);
+    DrawTextW(dc, L"フォルダー未選択", -1, &text, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, g_hotOpen ? RGB(66, 72, 86) : RGB(52, 57, 69));
+    RoundRect(dc, button.left, button.top, button.right + 1, button.bottom + 1, 8, 8);
+    SetTextColor(dc, RGB(230, 230, 230));
+    DrawTextW(dc, L"フォルダーを開く", -1, &button, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldFont);
+    EndPaint(hwnd, &ps);
+}
+
+static void HotOpen(int hot)
+{
+    if (hot != g_hotOpen)
+    {
+        g_hotOpen = hot;
+        InvalidateRect(g_tree, NULL, FALSE);
+    }
+}
+
+/* the empty view, and the dark name box */
+static LRESULT CALLBACK TreeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data)
+{
+    (void)id;
+    (void)data;
+    if (msg == WM_MOUSEMOVE)
+        WatchMouse(hwnd);
+    else if (msg == WM_MOUSELEAVE)
+    {
+        MouseLeft();
+        HotOpen(0);
+    }
+    if (!g_folder[0])
+    {
+        if (msg == WM_PAINT)
+        {
+            PaintEmpty(hwnd);
+            return 0;
+        }
+        if (msg == WM_ERASEBKGND)
+            return 1;
+        if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)
+        {
+            POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
+            RECT r = OpenRect();
+            int on = PtInRect(&r, pt);
+            HotOpen(on);
+            if (on && msg != WM_MOUSEMOVE)
+                PostMessageW(GetParent(hwnd), WM_APP_OPENFOLDER, 0, 0);
+            return 0;
+        }
+    }
+    if (msg == WM_CTLCOLOREDIT)
+    {
+        SetTextColor((HDC)wp, RGB(230, 230, 230));
+        SetBkColor((HDC)wp, RGB(35, 38, 46));
+        SetDCBrushColor((HDC)wp, RGB(35, 38, 46));
+        return (LRESULT)GetStockObject(DC_BRUSH);
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+static void CreateHeader(HWND parent, HINSTANCE inst);
+
 HWND Tree_Create(HWND parent, HINSTANCE inst)
 {
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_TREEVIEW_CLASSES};
     InitCommonControlsEx(&icc);
-    g_tree = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_NOHSCROLL, 0, 0, 0, 0, parent, NULL, inst, NULL);
+    g_tree = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_NOHSCROLL | TVS_EDITLABELS, 0, 0, 0, 0, parent, NULL, inst, NULL);
     if (!g_tree)
         return NULL;
+    SetWindowSubclass(g_tree, TreeProc, 1, 0);
+    CreateHeader(parent, inst);
     SetWindowTheme(g_tree, L"DarkMode_Explorer", NULL);
     TreeView_SetBkColor(g_tree, RGB(24, 26, 31));
     TreeView_SetTextColor(g_tree, RGB(204, 204, 204));
-    SendMessageW(g_tree, WM_SETFONT, (WPARAM)Ui_Font(), TRUE);
-    TreeView_SetItemHeight(g_tree, 24);
+    SendMessageW(g_tree, WM_SETFONT, (WPARAM)TreeFont(), TRUE);
+    TreeView_SetItemHeight(g_tree, 22);
+    TreeView_SetIndent(g_tree, 16);
     TreeView_SetExtendedStyle(g_tree, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
     return g_tree;
 }
@@ -82,8 +237,6 @@ HWND Tree_Create(HWND parent, HINSTANCE inst)
 int Tree_OpenPath(const wchar_t *folder)
 {
     wchar_t path[MAX_PATH];
-    const wchar_t *name;
-    HTREEITEM root;
     DWORD attr;
     size_t len = wcslen(folder);
 
@@ -101,24 +254,31 @@ int Tree_OpenPath(const wchar_t *folder)
     if (path[len - 1] == L'\\')
         path[len - 1] = L'\0';
 
+    g_edit = NULL;
+    g_closed = 0;
     TreeView_DeleteAllItems(g_tree);
-    name = wcsrchr(path, L'\\');
-    root = AddItem(TVI_ROOT, name ? name + 1 : path, path, 1);
-    if (!root)
-        return 0;
-    AddChildren(root, path);
-    TreeView_Expand(g_tree, root, TVE_EXPAND);
+    wcscpy_s(g_folder, MAX_PATH, path);
+    AddChildren(TVI_ROOT, path);
     return 1;
+}
+
+void Tree_Close(void)
+{
+    g_edit = NULL;
+    g_closed = g_near = 0;
+    g_hotButton = -1;
+    TreeView_DeleteAllItems(g_tree);
+    g_folder[0] = L'\0';
 }
 
 const wchar_t *Tree_Folder(void)
 {
-    TVITEMW tv = {0};
-    tv.mask = TVIF_PARAM;
-    tv.hItem = TreeView_GetRoot(g_tree);
-    if (!tv.hItem || !TreeView_GetItem(g_tree, &tv))
-        return L"";
-    return ((Node *)tv.lParam)->path;
+    return g_folder;
+}
+
+int Tree_Closed(void)
+{
+    return g_closed;
 }
 
 int Tree_OpenFolder(HWND parent)
@@ -165,6 +325,611 @@ static void RequestOpen(HWND parent, HTREEITEM item)
         free(copy);
 }
 
+static Node *NodeOf(HTREEITEM item)
+{
+    TVITEMW tv = {0};
+    tv.mask = TVIF_PARAM;
+    tv.hItem = item;
+    return item && TreeView_GetItem(g_tree, &tv) ? (Node *)tv.lParam : NULL;
+}
+
+static const wchar_t *NameOf(const wchar_t *path)
+{
+    const wchar_t *slash = wcsrchr(path, L'\\');
+    return slash ? slash + 1 : path;
+}
+
+static void Failed(HWND parent, const wchar_t *text)
+{
+    MessageBoxW(parent, text, L"PromEditor", MB_ICONERROR);
+}
+
+static int TellTabs(HWND parent, int op, const wchar_t *path, const wchar_t *newPath)
+{
+    TreeFile f = {path, newPath};
+    return (int)SendMessageW(parent, WM_APP_FILEOP, op, (LPARAM)&f);
+}
+
+/* NULL or TVI_ROOT = the top level */
+static HTREEITEM FirstChild(HTREEITEM parent)
+{
+    return !parent || parent == TVI_ROOT ? TreeView_GetRoot(g_tree) : TreeView_GetChild(g_tree, parent);
+}
+
+/* folders first, then by name, like AddChildren */
+static HTREEITEM InsertSorted(HTREEITEM parent, const wchar_t *path, int isDir)
+{
+    HTREEITEM after = TVI_FIRST, item;
+    for (item = FirstChild(parent); item; item = TreeView_GetNextSibling(g_tree, item))
+    {
+        Node *n = NodeOf(item);
+        if (n->isDir < isDir ||
+            (n->isDir == isDir && CompareStringOrdinal(NameOf(n->path), -1, NameOf(path), -1, TRUE) == CSTR_GREATER_THAN))
+            break;
+        after = item;
+    }
+    return AddItem(parent, after, path, isDir);
+}
+
+static void EditName(HTREEITEM item, int isNew)
+{
+    g_edit = item;
+    g_isNew = isNew;
+    SetFocus(g_tree);
+    TreeView_SelectItem(g_tree, item);
+    TreeView_EnsureVisible(g_tree, item);
+    if (!TreeView_EditLabel(g_tree, item))
+        g_edit = NULL;
+}
+
+/* create with a free default name, then let the user type the real one */
+static void Create(HWND parent, HTREEITEM dir, int isDir)
+{
+    Node *node = NodeOf(dir);
+    const wchar_t *folder = node ? node->path : g_folder; /* no item = top level */
+    wchar_t path[MAX_PATH];
+    HTREEITEM item;
+    int i, ok;
+
+    if (g_closed)
+    {
+        g_closed = 0;
+        SendMessageW(parent, WM_APP_FINDBAR, 0, 0);
+    }
+    if (dir)
+    {
+        if (!TreeView_GetChild(g_tree, dir))
+            AddChildren(dir, folder);
+        TreeView_Expand(g_tree, dir, TVE_EXPAND);
+    }
+    for (i = 1; i < 100; i++)
+    {
+        const wchar_t *base = isDir ? L"新しいフォルダー" : L"新しいファイル";
+        int n = i == 1 ? _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\%s", folder, base)
+                       : _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\%s %d", folder, base, i);
+        if (n < 0)
+            break;
+        if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
+            continue;
+        if (isDir)
+            ok = CreateDirectoryW(path, NULL);
+        else
+        {
+            HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+            ok = f != INVALID_HANDLE_VALUE;
+            if (ok)
+                CloseHandle(f);
+        }
+        if (!ok)
+            break;
+        item = InsertSorted(dir ? dir : TVI_ROOT, path, isDir);
+        if (item)
+            EditName(item, 1);
+        return;
+    }
+    Failed(parent, L"作成できませんでした。");
+}
+
+static void Delete(HWND parent, HTREEITEM item)
+{
+    Node *node = NodeOf(item);
+    wchar_t path[MAX_PATH], from[MAX_PATH + 1] = {0}, text[MAX_PATH + 160];
+    SHFILEOPSTRUCTW op = {0};
+    int flags;
+
+    wcscpy_s(path, MAX_PATH, node->path);
+    flags = TellTabs(parent, FILEOP_QUERY, path, NULL);
+    if (flags & FILE_RUNNING)
+    {
+        Failed(parent, L"実行中は削除できません。先に停止してください。");
+        return;
+    }
+    swprintf_s(text, ARRAYSIZE(text), L"「%s」をごみ箱に移動しますか?%s", NameOf(path),
+               flags & FILE_MODIFIED ? L"\n\n未保存の変更があるタブは、閉じずに残します。" : L"");
+    if (MessageBoxW(parent, text, L"PromEditor", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
+        return;
+    wcscpy_s(from, MAX_PATH, path); /* the list ends with two zeros */
+    op.hwnd = parent;
+    op.wFunc = FO_DELETE;
+    op.pFrom = from;
+    /* still warns if the file cannot go to the recycle bin */
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING;
+    if (SHFileOperationW(&op) || op.fAnyOperationsAborted ||
+        GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
+        return; /* Windows has already shown why */
+    TreeView_DeleteItem(g_tree, item);
+    TellTabs(parent, FILEOP_DELETED, path, NULL);
+}
+
+static void CopyText(HWND parent, const wchar_t *text)
+{
+    size_t bytes = (wcslen(text) + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    void *p = mem ? GlobalLock(mem) : NULL;
+    if (!p)
+        return;
+    memcpy(p, text, bytes);
+    GlobalUnlock(mem);
+    if (OpenClipboard(parent))
+    {
+        EmptyClipboard();
+        if (SetClipboardData(CF_UNICODETEXT, mem))
+            mem = NULL; /* the clipboard owns it now */
+        CloseClipboard();
+    }
+    if (mem)
+        GlobalFree(mem);
+}
+
+static void Reveal(const wchar_t *path)
+{
+    wchar_t args[MAX_PATH + 16];
+    swprintf_s(args, ARRAYSIZE(args), L"/select,\"%s\"", path);
+    ShellExecuteW(NULL, L"open", L"explorer.exe", args, NULL, SW_SHOWNORMAL);
+}
+
+/* read the disk again, keeping what is expanded and selected */
+static void Refresh(HTREEITEM parent, const wchar_t *dir)
+{
+    wchar_t path[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    HTREEITEM item, next;
+    HANDLE find;
+
+    for (item = FirstChild(parent); item; item = next)
+    {
+        Node *n = NodeOf(item);
+        DWORD attr = GetFileAttributesW(n->path);
+        next = TreeView_GetNextSibling(g_tree, item);
+        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) != !n->isDir)
+            TreeView_DeleteItem(g_tree, item);
+        else if (n->isDir && (TreeView_GetItemState(g_tree, item, TVIS_EXPANDED) & TVIS_EXPANDED))
+            Refresh(item, n->path);
+    }
+    if (_snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\*", dir) < 0)
+        return;
+    find = FindFirstFileW(path, &fd);
+    if (find == INVALID_HANDLE_VALUE)
+        return;
+    do
+    {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..") ||
+            _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\%s", dir, fd.cFileName) < 0)
+            continue;
+        for (item = FirstChild(parent); item; item = TreeView_GetNextSibling(g_tree, item))
+            if (!_wcsicmp(NodeOf(item)->path, path))
+                break;
+        if (!item)
+            InsertSorted(parent, path, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+}
+
+/* where the header buttons create: the selected folder, or the selected file's folder */
+static HTREEITEM TargetDir(void)
+{
+    HTREEITEM item = TreeView_GetSelection(g_tree);
+    Node *n = NodeOf(item);
+    return n && !n->isDir ? TreeView_GetParent(g_tree, item) : item;
+}
+
+void Tree_Button(HWND parent, int button)
+{
+    HTREEITEM item;
+    if (!g_folder[0])
+        return;
+    switch (button)
+    {
+    case BTN_NEWFILE:
+    case BTN_NEWDIR:
+        Create(parent, TargetDir(), button == BTN_NEWDIR);
+        break;
+    case BTN_REFRESH:
+        Refresh(TVI_ROOT, g_folder);
+        InvalidateRect(g_tree, NULL, FALSE);
+        break;
+    case BTN_COLLAPSE:
+        for (item = TreeView_GetRoot(g_tree); item; item = TreeView_GetNextSibling(g_tree, item))
+            TreeView_Expand(g_tree, item, TVE_COLLAPSE | TVE_COLLAPSERESET);
+        break;
+    case BTN_FOLD:
+        g_closed = !g_closed;
+        InvalidateRect(g_head, NULL, FALSE);
+        SendMessageW(parent, WM_APP_FINDBAR, 0, 0);
+        break;
+    }
+}
+
+static RECT ButtonRect(int i, int width)
+{
+    RECT r;
+    int x = width - 4 - (BTN_COUNT - i) * BTN_W;
+    SetRect(&r, x, (TABS_H - BTN_W) / 2, x + BTN_W, (TABS_H + BTN_W) / 2);
+    return r;
+}
+
+static int ButtonAt(HWND hwnd, LPARAM lp)
+{
+    POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
+    RECT c;
+    int i;
+    GetClientRect(hwnd, &c);
+    if (!g_folder[0])
+        return -1; /* just a title */
+    for (i = 0; i < BTN_COUNT; i++)
+    {
+        RECT r = ButtonRect(i, c.right);
+        if (PtInRect(&r, pt))
+            return i;
+    }
+    return pt.x < ButtonRect(0, c.right).left ? BTN_FOLD : -1;
+}
+
+static void Line(HDC dc, int x1, int y1, int x2, int y2)
+{
+    MoveToEx(dc, x1, y1, NULL);
+    LineTo(dc, x2, y2);
+}
+
+/* 16x16 line icons with their top left corner at x, y */
+static void Icon(HDC dc, int i, int x, int y)
+{
+    if (i == BTN_NEWFILE)
+    {
+        /* page with a folded corner, then a plus */
+        POINT page[] = {{x + 7, y + 14}, {x + 3, y + 14}, {x + 3, y + 1}, {x + 9, y + 1}, {x + 13, y + 5}, {x + 13, y + 8}};
+        Polyline(dc, page, ARRAYSIZE(page));
+        Line(dc, x + 9, y + 1, x + 9, y + 6);
+        Line(dc, x + 9, y + 5, x + 13, y + 5);
+    }
+    else if (i == BTN_NEWDIR)
+    {
+        POINT folder[] = {{x + 7, y + 13}, {x + 1, y + 13}, {x + 1, y + 2}, {x + 6, y + 2}, {x + 8, y + 4}, {x + 14, y + 4}, {x + 14, y + 8}};
+        Polyline(dc, folder, ARRAYSIZE(folder));
+        Line(dc, x + 1, y + 6, x + 6, y + 6);
+        Line(dc, x + 6, y + 6, x + 9, y + 3);
+    }
+    if (i == BTN_NEWFILE || i == BTN_NEWDIR)
+    {
+        Line(dc, x + 9, y + 12, x + 16, y + 12);
+        Line(dc, x + 12, y + 9, x + 12, y + 16);
+    }
+    else if (i == BTN_COLLAPSE)
+    {
+        POINT back[] = {{x + 5, y + 4}, {x + 5, y + 2}, {x + 14, y + 2}, {x + 14, y + 11}, {x + 12, y + 11}};
+        Polyline(dc, back, ARRAYSIZE(back));
+        Rectangle(dc, x + 2, y + 5, x + 12, y + 15);
+        Line(dc, x + 4, y + 10, x + 10, y + 10);
+    }
+}
+
+static void PaintHeader(HWND hwnd)
+{
+    PAINTSTRUCT ps;
+    HDC screen = BeginPaint(hwnd, &ps), dc = CreateCompatibleDC(screen);
+    HBITMAP bmp;
+    HGDIOBJ oldBmp, oldFont, oldPen, oldBrush;
+    HFONT bold, icons;
+    LOGFONTW lf;
+    RECT c, r;
+    int i;
+
+    GetClientRect(hwnd, &c);
+    bmp = CreateCompatibleBitmap(screen, c.right, c.bottom);
+    oldBmp = SelectObject(dc, bmp);
+    GetObjectW(TreeFont(), sizeof(lf), &lf);
+    lf.lfWeight = FW_BOLD;
+    bold = CreateFontIndirectW(&lf);
+    icons = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                        0, 0, CLEARTYPE_QUALITY, 0, L"Segoe MDL2 Assets");
+    SetDCBrushColor(dc, RGB(24, 26, 31));
+    FillRect(dc, &c, (HBRUSH)GetStockObject(DC_BRUSH));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(204, 204, 204));
+
+    oldFont = SelectObject(dc, icons);
+    SetRect(&r, 4, 0, 22, c.bottom);
+    if (g_folder[0])
+        DrawTextW(dc, g_closed ? L"\xE76C" : L"\xE70D", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, bold);
+    SetRect(&r, g_folder[0] ? 24 : 16, 0, g_near && g_folder[0] ? ButtonRect(0, c.right).left - 4 : c.right - 6, c.bottom);
+    if (r.right > r.left)
+        DrawTextW(dc, g_folder[0] ? NameOf(g_folder) : L"エクスプローラー", -1, &r, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    oldPen = SelectObject(dc, GetStockObject(DC_PEN));
+    oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    SetDCPenColor(dc, RGB(204, 204, 204));
+    SelectObject(dc, icons);
+    for (i = 0; g_near && g_folder[0] && i < BTN_COUNT; i++)
+    {
+        r = ButtonRect(i, c.right);
+        if (i == g_hotButton)
+        {
+            SetDCBrushColor(dc, RGB(52, 57, 69));
+            FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+        }
+        if (i == BTN_REFRESH)
+            DrawTextW(dc, L"\xE72C", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        else
+            Icon(dc, i, r.left + 4, r.top + 4);
+    }
+    BitBlt(screen, 0, 0, c.right, c.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldFont);
+    SelectObject(dc, oldBmp);
+    DeleteObject(bold);
+    DeleteObject(icons);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    EndPaint(hwnd, &ps);
+}
+
+static LRESULT CALLBACK HeadProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_PAINT:
+        PaintHeader(hwnd);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_MOUSEMOVE:
+    {
+        int hot = ButtonAt(hwnd, lp);
+        WatchMouse(hwnd);
+        if (hot != g_hotButton)
+        {
+            g_hotButton = hot;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        g_hotButton = -1;
+        MouseLeft();
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case WM_LBUTTONDOWN:
+    {
+        int button = ButtonAt(hwnd, lp);
+        if (button < 0)
+            return 0;
+        /* finishes a name being typed, which is applied before the button */
+        SetFocus(g_tree);
+        PostMessageW(GetParent(hwnd), WM_APP_TREEBUTTON, button, 0);
+        return 0;
+    }
+    case WM_RBUTTONUP:
+        /* the menu of the open folder itself */
+        SetFocus(g_tree);
+        PostMessageW(GetParent(hwnd), WM_APP_TREEMENU, 0, 0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void CreateHeader(HWND parent, HINSTANCE inst)
+{
+    static const wchar_t *tips[BTN_COUNT] = {L"新しいファイル", L"新しいフォルダー", L"最新の状態に更新", L"すべて折りたたむ"};
+    WNDCLASSW wc = {0};
+    int i;
+
+    wc.lpfnWndProc = HeadProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.lpszClassName = L"PromEditorTreeHeader";
+    RegisterClassW(&wc);
+    g_head = CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD, 0, 0, 0, 0, parent, NULL, inst, NULL);
+    g_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP,
+                            0, 0, 0, 0, g_head, NULL, inst, NULL);
+    SetWindowTheme(g_tip, L"DarkMode_Explorer", NULL);
+    for (i = 0; i < BTN_COUNT; i++)
+    {
+        TTTOOLINFOW tool = {0};
+        tool.cbSize = sizeof(tool);
+        tool.uFlags = TTF_SUBCLASS;
+        tool.hwnd = g_head;
+        tool.uId = i;
+        tool.lpszText = (wchar_t *)tips[i];
+        SendMessageW(g_tip, TTM_ADDTOOLW, 0, (LPARAM)&tool);
+    }
+}
+
+void Tree_MoveHeader(int show, int y, int width)
+{
+    int i;
+    ShowWindow(g_head, show ? SW_SHOW : SW_HIDE);
+    if (!show)
+        return;
+    MoveWindow(g_head, 0, y, width, TABS_H, TRUE);
+    SendMessageW(g_tip, TTM_ACTIVATE, g_folder[0] != 0, 0); /* no buttons without a folder */
+    for (i = 0; i < BTN_COUNT; i++)
+    {
+        TTTOOLINFOW tool = {0};
+        tool.cbSize = sizeof(tool);
+        tool.hwnd = g_head;
+        tool.uId = i;
+        tool.rect = ButtonRect(i, width);
+        SendMessageW(g_tip, TTM_NEWTOOLRECTW, 0, (LPARAM)&tool);
+    }
+    InvalidateRect(g_head, NULL, FALSE);
+}
+
+void Tree_ShowMenu(HWND parent, LPARAM lp)
+{
+    enum
+    {
+        M_OPEN = 1,
+        M_NEWFILE,
+        M_NEWDIR,
+        M_REVEAL,
+        M_COPY,
+        M_COPYREL,
+        M_RENAME,
+        M_DELETE,
+        M_CLOSE
+    };
+    HTREEITEM item = (HTREEITEM)lp;
+    Node *node = NodeOf(item); /* NULL: the header or empty space */
+    HMENU menu;
+    POINT pt;
+    int id;
+
+    if ((item && !node) || !g_folder[0])
+        return;
+    menu = CreatePopupMenu();
+    if (!node || node->isDir)
+    {
+        AppendMenuW(menu, MF_STRING, M_NEWFILE, L"新しいファイル...");
+        AppendMenuW(menu, MF_STRING, M_NEWDIR, L"新しいフォルダー...");
+    }
+    else
+        AppendMenuW(menu, MF_STRING, M_OPEN, L"開く");
+    AppendMenuW(menu, MF_STRING, M_REVEAL, L"エクスプローラーで表示");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, M_COPY, L"パスのコピー");
+    if (node)
+    {
+        AppendMenuW(menu, MF_STRING, M_COPYREL, L"相対パスのコピー");
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(menu, MF_STRING, M_RENAME, L"名前の変更...");
+        AppendMenuW(menu, MF_STRING, M_DELETE, L"削除");
+    }
+    else
+    {
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(menu, MF_STRING, M_CLOSE, L"フォルダーを閉じる");
+    }
+
+    TreeView_SelectItem(g_tree, item);
+    GetCursorPos(&pt);
+    id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, parent, NULL);
+    DestroyMenu(menu);
+
+    switch (id)
+    {
+    case M_OPEN:
+        RequestOpen(parent, item);
+        break;
+    case M_NEWFILE:
+    case M_NEWDIR:
+        Create(parent, item, id == M_NEWDIR);
+        break;
+    case M_REVEAL:
+        Reveal(node ? node->path : g_folder);
+        break;
+    case M_COPY:
+        CopyText(parent, node ? node->path : g_folder);
+        break;
+    case M_COPYREL:
+        CopyText(parent, node->path + wcslen(g_folder) + 1);
+        break;
+    case M_RENAME:
+        EditName(item, 0);
+        break;
+    case M_DELETE:
+        Delete(parent, item);
+        break;
+    case M_CLOSE:
+        SendMessageW(parent, WM_APP_CLOSEFOLDER, 0, 0);
+        break;
+    }
+}
+
+static int GoodName(const wchar_t *name)
+{
+    size_t n = wcslen(name);
+    return n && !wcspbrk(name, L"\\/:*?\"<>|") && name[n - 1] != L'.' && name[n - 1] != L' ';
+}
+
+void Tree_NameDone(HWND parent)
+{
+    HTREEITEM item = g_edit, up;
+    Node *node = NodeOf(item);
+    wchar_t old[MAX_PATH], path[MAX_PATH];
+    int isDir, isNew = g_isNew, expanded, flags;
+    size_t dirLen;
+
+    g_edit = NULL;
+    if (!node)
+        return;
+    wcscpy_s(old, MAX_PATH, node->path);
+    isDir = node->isDir;
+    if (g_cancel)
+    {
+        /* a new item that was never named is taken back */
+        if (isNew && (isDir ? RemoveDirectoryW(old) : DeleteFileW(old)))
+            TreeView_DeleteItem(g_tree, item);
+        return;
+    }
+    dirLen = NameOf(old) - old;
+    if (wcscmp(g_typed, NameOf(old)))
+    {
+        if (!GoodName(g_typed) || dirLen + wcslen(g_typed) >= MAX_PATH)
+        {
+            Failed(parent, L"この名前は使えません。");
+            return;
+        }
+        wcsncpy_s(path, MAX_PATH, old, dirLen);
+        wcscat_s(path, MAX_PATH, g_typed);
+        flags = TellTabs(parent, FILEOP_QUERY, old, isDir ? NULL : path);
+        if (flags & (FILE_RUNNING | FILE_KIND))
+        {
+            Failed(parent, flags & FILE_RUNNING ? L"実行中は名前を変更できません。先に停止してください。"
+                                                : L"画像とそれ以外を入れ替える変更は、タブを閉じてから行ってください。");
+            return;
+        }
+        /* never overwrites: fails if the name is taken */
+        if (!MoveFileW(old, path))
+        {
+            Failed(parent, L"名前を変更できません。同じ名前があるか、使用中の可能性があります。");
+            return;
+        }
+        expanded = (TreeView_GetItemState(g_tree, item, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
+        up = TreeView_GetParent(g_tree, item);
+        TreeView_DeleteItem(g_tree, item);
+        item = InsertSorted(up, path, isDir);
+        if (item)
+        {
+            TreeView_SelectItem(g_tree, item);
+            if (expanded)
+            {
+                AddChildren(item, path);
+                TreeView_Expand(g_tree, item, TVE_EXPAND);
+            }
+        }
+        TellTabs(parent, FILEOP_RENAMED, old, path);
+    }
+    if (isNew && !isDir && item)
+        RequestOpen(parent, item);
+}
+
+int Tree_Editing(const MSG *msg)
+{
+    return g_tree && msg->hwnd && msg->hwnd == TreeView_GetEditControl(g_tree);
+}
+
 /* Supply the item text, cut with "..." to fit the visible width */
 static void FitName(TVITEMW *item)
 {
@@ -189,7 +954,7 @@ static void FitName(TVITEMW *item)
 
     len = (int)wcslen(item->pszText);
     dc = GetDC(g_tree);
-    old = SelectObject(dc, Ui_Font());
+    old = SelectObject(dc, TreeFont());
     GetTextExtentPoint32W(dc, item->pszText, len, &size);
     if (size.cx > room)
     {
@@ -206,11 +971,46 @@ static void FitName(TVITEMW *item)
     ReleaseDC(g_tree, dc);
 }
 
-void Tree_Notify(HWND parent, NMHDR *hdr)
+/* one vertical line under the arrow of every folder above the item */
+static void DrawGuides(const NMCUSTOMDRAW *cd)
+{
+    HTREEITEM item = (HTREEITEM)cd->dwItemSpec, up = item;
+    RECT label;
+    HGDIOBJ old;
+    int indent = (int)TreeView_GetIndent(g_tree), i;
+
+    /* the selection and hover boxes cover the lines */
+    if ((cd->uItemState & (CDIS_HOT | CDIS_SELECTED | CDIS_DROPHILITED)) ||
+        (TreeView_GetItemState(g_tree, item, TVIS_SELECTED | TVIS_DROPHILITED) & (TVIS_SELECTED | TVIS_DROPHILITED)))
+        return;
+    if (!TreeView_GetItemRect(g_tree, item, &label, TRUE))
+        return;
+    old = SelectObject(cd->hdc, GetStockObject(DC_PEN));
+    SetDCPenColor(cd->hdc, RGB(52, 57, 69));
+    for (i = 1; (up = TreeView_GetParent(g_tree, up)) != NULL; i++)
+    {
+        int x = label.left - (i + 1) * indent + 8;
+        Line(cd->hdc, x, cd->rc.top, x, cd->rc.bottom);
+    }
+    SelectObject(cd->hdc, old);
+}
+
+LRESULT Tree_Notify(HWND parent, NMHDR *hdr)
 {
     NMTREEVIEWW *tv = (NMTREEVIEWW *)hdr;
 
-    if (hdr->code == TVN_GETDISPINFOW)
+    if (hdr->code == NM_CUSTOMDRAW)
+    {
+        NMCUSTOMDRAW *cd = (NMCUSTOMDRAW *)hdr;
+        if (cd->dwDrawStage == CDDS_PREPAINT)
+            return CDRF_NOTIFYITEMDRAW;
+        if (cd->dwDrawStage == CDDS_ITEMPREPAINT)
+            return CDRF_NOTIFYPOSTPAINT; /* drawn as usual, then the lines */
+        if (cd->dwDrawStage == CDDS_ITEMPOSTPAINT)
+            DrawGuides(cd);
+        return CDRF_DODEFAULT;
+    }
+    else if (hdr->code == TVN_GETDISPINFOW)
     {
         TVITEMW *item = &((NMTVDISPINFOW *)hdr)->item;
         if (item->mask & TVIF_TEXT)
@@ -218,6 +1018,8 @@ void Tree_Notify(HWND parent, NMHDR *hdr)
     }
     else if (hdr->code == TVN_DELETEITEMW)
     {
+        if (tv->itemOld.hItem == g_edit)
+            g_edit = NULL; /* gone before its name was applied */
         free((void *)tv->itemOld.lParam);
     }
     else if (hdr->code == TVN_ITEMEXPANDINGW && tv->action == TVE_EXPAND)
@@ -238,9 +1040,45 @@ void Tree_Notify(HWND parent, NMHDR *hdr)
         TreeView_HitTest(g_tree, &hit);
         if (hit.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT | TVHT_ONITEMINDENT))
             RequestOpen(parent, hit.hItem);
+        else if (!hit.hItem)
+            TreeView_SelectItem(g_tree, NULL); /* then new files go to the top */
     }
     else if (hdr->code == NM_RETURN)
     {
         RequestOpen(parent, TreeView_GetSelection(g_tree));
     }
+    else if (hdr->code == NM_RCLICK)
+    {
+        TVHITTESTINFO hit = {0};
+        GetCursorPos(&hit.pt);
+        ScreenToClient(g_tree, &hit.pt);
+        TreeView_HitTest(g_tree, &hit);
+        PostMessageW(parent, WM_APP_TREEMENU, 0, (LPARAM)hit.hItem);
+        return 1;
+    }
+    else if (hdr->code == TVN_BEGINLABELEDITW)
+    {
+        HTREEITEM item = ((NMTVDISPINFOW *)hdr)->item.hItem;
+        Node *node = NodeOf(item);
+        HWND box = TreeView_GetEditControl(g_tree);
+        const wchar_t *name, *dot;
+        if (item != g_edit || !node || !box)
+            return TRUE;           /* only the menu starts editing, not a slow double click */
+        name = NameOf(node->path); /* the label may be shortened */
+        dot = node->isDir ? NULL : wcsrchr(name, L'.');
+        SetWindowTextW(box, name);
+        SendMessageW(box, EM_SETLIMITTEXT, MAX_PATH - 1, 0);
+        /* select the name without the extension, after the tree has selected all */
+        PostMessageW(box, EM_SETSEL, 0, dot && dot != name ? (LPARAM)(dot - name) : -1);
+    }
+    else if (hdr->code == TVN_ENDLABELEDITW)
+    {
+        const wchar_t *text = ((NMTVDISPINFOW *)hdr)->item.pszText;
+        g_cancel = !text;
+        if (text)
+            wcsncpy_s(g_typed, MAX_PATH, text, _TRUNCATE);
+        /* work on the item after the tree is done with it; keep the text callback */
+        PostMessageW(parent, WM_APP_TREENAME, 0, 0);
+    }
+    return 0;
 }

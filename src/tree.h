@@ -8,4 +8,39 @@ HWND Tree_Create(HWND parent, HINSTANCE inst);
 int Tree_OpenFolder(HWND parent);
 int Tree_OpenPath(const wchar_t *folder); /* 0 if it is not there */
 const wchar_t *Tree_Folder(void);         /* "" if no folder is open */
-void Tree_Notify(HWND parent, NMHDR *hdr);
+void Tree_Close(void);
+LRESULT Tree_Notify(HWND parent, NMHDR *hdr);
+
+/* right-click menu: the tree posts these to the main window, which passes them back */
+#define WM_APP_TREEMENU (WM_APP + 60) /* lParam = item */
+#define WM_APP_TREENAME (WM_APP + 61) /* a name was typed or cancelled */
+void Tree_ShowMenu(HWND parent, LPARAM item);
+/* sent to the main window: "close folder" was chosen in the menu */
+#define WM_APP_CLOSEFOLDER (WM_APP + 64)
+/* sent to the main window: the "open folder" button of the empty tree */
+#define WM_APP_OPENFOLDER (WM_APP + 65)
+void Tree_NameDone(HWND parent);
+int Tree_Editing(const MSG *msg); /* 1 = a key for the name box: no shortcuts */
+
+/* the header row: folder name and buttons */
+#define WM_APP_TREEBUTTON (WM_APP + 63) /* wParam = button */
+void Tree_Button(HWND parent, int button);
+void Tree_MoveHeader(int show, int y, int width);
+int Tree_Closed(void); /* 1 = the list is folded under the header */
+
+/* sent to the main window about open tabs: wParam = one of these, lParam = TreeFile* */
+#define WM_APP_FILEOP (WM_APP + 62)
+enum
+{
+    FILEOP_QUERY, /* returns FILE_* flags */
+    FILEOP_RENAMED,
+    FILEOP_DELETED
+};
+#define FILE_RUNNING 1
+#define FILE_MODIFIED 2
+#define FILE_KIND 4 /* an open file would turn into an image, or back */
+
+typedef struct
+{
+    const wchar_t *path, *newPath; /* newPath may be NULL; a folder covers its files */
+} TreeFile;

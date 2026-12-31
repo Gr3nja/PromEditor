@@ -7,7 +7,7 @@ typedef struct
     int hasWindow, maximized;
     RECT window; /* restored (not maximized) position */
     wchar_t folder[MAX_PATH];
-    int treeWidth, showTree;
+    int treeWidth, showTree, showMinimap, termHeight;
     int count, active; /* active = -1 if it was not a file */
     struct
     {

@@ -6,6 +6,11 @@
 
 #define INDIC_AUTO 8 /* marks closers that were inserted automatically */
 #define MAX_INDENT 256
+#define MIN_PREFIX 2 /* letters typed before words are offered */
+#define MAX_WORD 64
+#define MAX_WORDS 200
+#define MAX_SCAN (2 * 1024 * 1024) /* no completion in larger files */
+#define RGBA(r, g, b) (0xFF000000u | RGB(r, g, b))
 
 static sptr_t Msg(HWND e, UINT m, uptr_t w, sptr_t l)
 {
@@ -23,6 +28,67 @@ static int IsWord(int c)
            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
+/* identifier characters; Japanese text is left out of completion */
+static int IsName(int c)
+{
+    return c < 0x80 && IsWord(c);
+}
+
+/* offer words of this file that begin like the one being typed */
+static void Complete(HWND e)
+{
+    static char list[MAX_WORDS * (MAX_WORD + 1)];
+    static const char *found[MAX_WORDS];
+    static int lens[MAX_WORDS];
+    sptr_t pos = Msg(e, SCI_GETCURRENTPOS, 0, 0), start = pos;
+    sptr_t len = Msg(e, SCI_GETLENGTH, 0, 0), i = 0, at;
+    const char *text;
+    int prefix, count = 0, out = 0, n, k;
+
+    while (start > 0 && IsName(At(e, start - 1)))
+        start--;
+    prefix = (int)(pos - start);
+    if (prefix < MIN_PREFIX || len > MAX_SCAN || (At(e, start) >= '0' && At(e, start) <= '9'))
+        return;
+    text = (const char *)Msg(e, SCI_GETCHARACTERPOINTER, 0, 0);
+
+    while (i < len && count < MAX_WORDS)
+    {
+        if (!IsName((unsigned char)text[i]))
+        {
+            i++;
+            continue;
+        }
+        for (at = i; i < len && IsName((unsigned char)text[i]); i++)
+            ;
+        n = (int)(i - at);
+        if (at == start || n <= prefix || n > MAX_WORD || _strnicmp(text + at, text + start, prefix))
+            continue;
+        for (k = 0; k < count; k++)
+            if (lens[k] == n && !memcmp(found[k], text + at, n))
+                break;
+        if (k == count)
+        {
+            found[count] = text + at;
+            lens[count++] = n;
+        }
+    }
+    if (!count)
+    {
+        Msg(e, SCI_AUTOCCANCEL, 0, 0);
+        return;
+    }
+    for (k = 0; k < count; k++)
+    {
+        if (k)
+            list[out++] = ' ';
+        memcpy(list + out, found[k], lens[k]);
+        out += lens[k];
+    }
+    list[out] = 0;
+    Msg(e, SCI_AUTOCSHOW, prefix, (sptr_t)list);
+}
+
 static int IsPython(HWND e)
 {
     char name[64] = {0};
@@ -33,7 +99,10 @@ static int IsPython(HWND e)
 
 static int CloserOf(int c)
 {
-    return c == '(' ? ')' : c == '[' ? ']' : c == '{' ? '}' : c == '"' || c == '\'' ? c : 0;
+    return c == '(' ? ')' : c == '['            ? ']'
+                        : c == '{'              ? '}'
+                        : c == '"' || c == '\'' ? c
+                                                : 0;
 }
 
 static int IsAuto(HWND e, sptr_t pos)
@@ -115,7 +184,8 @@ static void NewLine(HWND e)
     {
         char tail[MAX_INDENT + 4];
         int mode = (int)Msg(e, SCI_GETEOLMODE, 0, 0);
-        strcpy_s(tail, sizeof(tail), mode == SC_EOL_CRLF ? "\r\n" : mode == SC_EOL_CR ? "\r" : "\n");
+        strcpy_s(tail, sizeof(tail), mode == SC_EOL_CRLF ? "\r\n" : mode == SC_EOL_CR ? "\r"
+                                                                                      : "\n");
         strcat_s(tail, sizeof(tail), base);
         Msg(e, SCI_INSERTTEXT, pos, (sptr_t)tail);
     }
@@ -166,6 +236,15 @@ void AutoEdit_Init(HWND e)
     Msg(e, SCI_SETUSETABS, 0, 0);
     Msg(e, SCI_SETINDENT, 4, 0);
     Msg(e, SCI_INDICSETSTYLE, INDIC_AUTO, INDIC_HIDDEN);
+
+    /* dark completion list */
+    Msg(e, SCI_AUTOCSETIGNORECASE, 1, 0);
+    Msg(e, SCI_AUTOCSETORDER, SC_ORDER_PERFORMSORT, 0);
+    Msg(e, SCI_AUTOCSETMAXHEIGHT, 8, 0);
+    Msg(e, SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST, RGBA(212, 212, 212));
+    Msg(e, SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_BACK, RGBA(24, 26, 31));
+    Msg(e, SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED, RGBA(255, 255, 255));
+    Msg(e, SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED_BACK, RGBA(38, 79, 120));
 }
 
 void AutoEdit_CharAdded(HWND e, int ch)
@@ -178,6 +257,11 @@ void AutoEdit_CharAdded(HWND e, int ch)
     if (ch == (Msg(e, SCI_GETEOLMODE, 0, 0) == SC_EOL_CR ? '\r' : '\n'))
     {
         NewLine(e);
+        return;
+    }
+    if (IsName(ch))
+    {
+        Complete(e);
         return;
     }
     /* typing over an automatic closer */
