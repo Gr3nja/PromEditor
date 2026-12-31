@@ -10,7 +10,7 @@
 #include "image.h"
 
 #define TAB_MAX_W 240
-#define NAV_W 56 /* back / forward buttons */
+#define NAV_W 56  /* back / forward buttons */
 #define ICON_X 8
 #define NAME_X 30 /* icon, then the name */
 #define CLOSE_W 24

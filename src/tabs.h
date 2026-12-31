@@ -18,12 +18,13 @@ typedef struct
 
 #define UNSYNCED_GONE 1 /* the file was deleted */
 #define UNSYNCED_KEPT 2 /* the file changed and the editor's text was kept */
+#define UNSYNCED_ENCODING 3 /* another encoding was chosen */
 
 typedef struct
 {
     sptr_t doc; /* Scintilla document */
     wchar_t path[MAX_PATH];
-    int bom, modified;
+    int bom, modified; /* bom: the encoding, 0 UTF-8, 1 with BOM, 2 Shift_JIS */
     sptr_t anchor, caret, top, xoffset;
     unsigned rev; /* counts edits */
     unsigned backupId, backupRev;

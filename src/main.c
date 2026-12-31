@@ -36,6 +36,38 @@ static sptr_t Sci(UINT msg, uptr_t w, sptr_t l)
     return SendMessageW(g_edit, msg, w, l);
 }
 
+#define MARK_CARETLINE 0
+#define INDIC_BRACE 11 /* 8 to 10 are taken by autoedit.c and colors.c */
+
+/* box the bracket before or after the caret, and its partner; nothing if it has none */
+static void HighlightBrace(void)
+{
+    sptr_t pos = Sci(SCI_GETCURRENTPOS, 0, 0), p, at = -1, match = -1;
+
+    if (Sci(SCI_GETSELECTIONEMPTY, 0, 0))
+        for (p = pos - 1; p <= pos && match < 0; p++)
+        {
+            int c = p < 0 ? 0 : (int)Sci(SCI_GETCHARAT, p, 0);
+            if (c && strchr("()[]{}", c))
+            {
+                match = Sci(SCI_BRACEMATCH, p, 0);
+                at = p;
+            }
+        }
+    Sci(SCI_BRACEHIGHLIGHT, match < 0 ? -1 : at, match);
+}
+
+/* like the line in the text, the margins are marked only while the editor has the focus */
+static void MarkCaretLine(int focused)
+{
+    sptr_t line = Sci(SCI_LINEFROMPOSITION, Sci(SCI_GETCURRENTPOS, 0, 0), 0);
+    if (focused && (Sci(SCI_MARKERGET, line, 0) & (1 << MARK_CARETLINE)))
+        return;
+    Sci(SCI_MARKERDELETEALL, MARK_CARETLINE, 0);
+    if (focused)
+        Sci(SCI_MARKERADD, line, MARK_CARETLINE);
+}
+
 static void SetupEditor(HMODULE lexilla)
 {
     CreateLexerFn create = (CreateLexerFn)GetProcAddress(lexilla, "CreateLexer");
@@ -54,13 +86,27 @@ static void SetupEditor(HMODULE lexilla)
     Sci(SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
     Sci(SCI_SETMARGINWIDTHN, 0, 48);
     Sci(SCI_SETMARGINCURSORN, 0, SC_CURSORARROW);
+    /* margin 1: the gap between the numbers and the text */
+    Sci(SCI_SETMARGINWIDTHN, 1, 24);
+    Sci(SCI_SETMARGINCURSORN, 1, SC_CURSORARROW);
+    /* the current line color over both margins: translucent, so that the number
+       shows through. 0xAABBGGRR; on the margin color it gives RGB(42, 46, 55) */
+    Sci(SCI_SETMARGINMASKN, 0, 1 << MARK_CARETLINE);
+    Sci(SCI_MARKERDEFINE, MARK_CARETLINE, SC_MARK_FULLRECT);
+    Sci(SCI_MARKERSETBACKTRANSLUCENT, MARK_CARETLINE, RGB(184, 208, 237) | (12u << 24));
     Sci(SCI_SETTABWIDTH, 4, 0);
     AutoEdit_Init(g_edit);
-    Sci(SCI_SETMARGINLEFT, 0, 8);
+    Sci(SCI_SETMARGINLEFT, 0, 0);
     Sci(SCI_SETEXTRAASCENT, 1, 0);
     Sci(SCI_SETEXTRADESCENT, 1, 0);
     Sci(SCI_SETCARETLINEBACK, RGB(42, 46, 55), 0);
     Sci(SCI_SETCARETLINEVISIBLE, 1, 0);
+    Sci(SCI_INDICSETSTYLE, INDIC_BRACE, INDIC_STRAIGHTBOX);
+    Sci(SCI_INDICSETFORE, INDIC_BRACE, RGB(150, 160, 180));
+    Sci(SCI_INDICSETALPHA, INDIC_BRACE, 40);
+    Sci(SCI_INDICSETOUTLINEALPHA, INDIC_BRACE, 170);
+    Sci(SCI_INDICSETUNDER, INDIC_BRACE, 1);
+    Sci(SCI_BRACEHIGHLIGHTINDICATOR, 1, INDIC_BRACE);
     Sci(SCI_SETSCROLLWIDTH, 1, 0);
     Sci(SCI_SETSCROLLWIDTHTRACKING, 1, 0);
     Sci(SCI_SETVSCROLLBAR, 0, 0);
@@ -95,18 +141,20 @@ enum
     ID_TERMINAL,
     ID_NEWTERM,
     ID_SPLITTERM,
-    ID_CLOSEFOLDER
+    ID_CLOSEFOLDER,
+    ID_ENC_UTF8,
+    ID_ENC_SJIS
 };
 
 #define SPLIT 4
-#define TIMER_RUN 1                        /* watches for the end of running programs */
+#define TIMER_RUN 1 /* watches for the end of running programs */
 #define TIMER_BACKUP 2
 #define TIMER_DISK 3 /* looks for changes made by other programs */
 #define DISK_MS 2000
 #define TIMER_OPEN 4       /* retries files that arrived while a dialog was open */
 #define COPY_OPEN 0x50454F /* WM_COPYDATA: a path from another instance */
 #define QUEUE_MAX 128
-#define WM_APP_DISK (WM_APP + 80) /* check the current file now */
+#define WM_APP_DISK (WM_APP + 80)          /* check the current file now */
 #define TREE_MIN 165                       /* dragging below half of this folds the tree */
 #define TREE_MAX 400                       /* and never more than half the window */
 #define STATUS GetSystemMetrics(SM_CYMENU) /* same height as the menu bar */
@@ -119,7 +167,14 @@ static int g_showMap = 1;
 static HWND g_term;
 static int g_showTerm, g_termHeight = 240, g_termFocus;
 static wchar_t g_path[MAX_PATH]; /* empty = untitled */
-static int g_bom;                /* keep the UTF-8 BOM if the file had one */
+/* the encoding of the file; the editor itself always holds UTF-8 */
+enum
+{
+    ENC_UTF8,
+    ENC_UTF8_BOM, /* kept if the file had one */
+    ENC_SJIS      /* code page 932 */
+};
+static int g_enc;
 
 /* a cloaked window is drawn but not yet shown: no white flash at startup */
 static void Cloak(BOOL on)
@@ -187,6 +242,87 @@ static char *ReadWhole(const wchar_t *path, DWORD *len)
     return data;
 }
 
+/* file bytes to UTF-8. Returns 0 if neither UTF-8 nor Shift_JIS; *out is free()d by the caller.
+ *inexact: saving as Shift_JIS would not give back the same bytes */
+static int Decode(const char *data, size_t size, char **out, size_t *len, int *enc, int *inexact)
+{
+    int bom = size >= 3 && !memcmp(data, "\xEF\xBB\xBF", 3);
+    const char *src = data + (bom ? 3 : 0);
+    int n = (int)(size - (bom ? 3 : 0)), wn, i, backn;
+    wchar_t *wide;
+    char *back;
+
+    *inexact = 0;
+    if (memchr(src, '\0', n))
+        return 0;
+    if (!n || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, n, NULL, 0))
+    {
+        if ((*out = (char *)malloc((size_t)n + 1)) == NULL)
+            return 0;
+        memcpy(*out, src, n);
+        (*out)[n] = '\0';
+        *len = n;
+        *enc = bom ? ENC_UTF8_BOM : ENC_UTF8;
+        return 1;
+    }
+    if (bom || (wn = MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, src, n, NULL, 0)) <= 0 ||
+        (wide = (wchar_t *)malloc(wn * sizeof(wchar_t))) == NULL)
+        return 0;
+    MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, src, n, wide, wn);
+    /* Windows turns some unused bytes into these instead of failing */
+    for (i = 0; i < wn; i++)
+        if (wide[i] == 0x80 || (wide[i] >= 0xF8F0 && wide[i] <= 0xF8F3))
+        {
+            free(wide);
+            return 0;
+        }
+    backn = WideCharToMultiByte(932, 0, wide, wn, NULL, 0, NULL, NULL);
+    back = (char *)malloc((size_t)backn + 1);
+    if (back)
+        WideCharToMultiByte(932, 0, wide, wn, back, backn, NULL, NULL);
+    *inexact = !back || backn != n || memcmp(back, src, n);
+    free(back);
+    *len = WideCharToMultiByte(CP_UTF8, 0, wide, wn, NULL, 0, NULL, NULL);
+    if ((*out = (char *)malloc(*len + 1)) != NULL)
+    {
+        WideCharToMultiByte(CP_UTF8, 0, wide, wn, *out, (int)*len, NULL, NULL);
+        (*out)[*len] = '\0';
+        *enc = ENC_SJIS;
+    }
+    free(wide);
+    return *out != NULL;
+}
+
+/* UTF-8 to file bytes: 1 = done, 0 = a character is not in Shift_JIS, -1 = no memory */
+static int Encode(const char *text, size_t len, int enc, char **out, size_t *size)
+{
+    int wn, n = 0, bom = enc == ENC_UTF8_BOM ? 3 : 0;
+    BOOL missing = FALSE;
+    wchar_t *wide;
+
+    if (enc != ENC_SJIS || !len)
+    {
+        *size = len + bom;
+        if ((*out = (char *)malloc(*size + 1)) == NULL)
+            return -1;
+        memcpy(*out, "\xEF\xBB\xBF", bom);
+        memcpy(*out + bom, text, len);
+        return 1;
+    }
+    wn = MultiByteToWideChar(CP_UTF8, 0, text, (int)len, NULL, 0);
+    if ((wide = (wchar_t *)malloc(wn * sizeof(wchar_t))) == NULL)
+        return -1;
+    MultiByteToWideChar(CP_UTF8, 0, text, (int)len, wide, wn);
+    n = WideCharToMultiByte(932, WC_NO_BEST_FIT_CHARS, wide, wn, NULL, 0, NULL, &missing);
+    *out = missing ? NULL : (char *)malloc((size_t)n + 1);
+    if (*out)
+        WideCharToMultiByte(932, WC_NO_BEST_FIT_CHARS, wide, wn, *out, n, NULL, NULL);
+    *size = n;
+    free(wide);
+    return missing ? 0 : *out ? 1
+                              : -1;
+}
+
 static void UpdateTitle(void)
 {
     wchar_t title[MAX_PATH + 32];
@@ -206,8 +342,9 @@ static void UpdateTitle(void)
     swprintf_s(title, ARRAYSIZE(title), L"%s%s%s%s", Dirty() ? L"*" : L"",
                name, folder[0] ? L" - " : L"", folder);
     SetWindowTextW(g_main, title);
-    Tabs_Update(g_path, g_bom, Dirty() != 0);
+    Tabs_Update(g_path, g_enc, Dirty() != 0);
     Minimap_Update(); /* the colors may have changed */
+    CheckMenuRadioItem(g_menu, ID_ENC_UTF8, ID_ENC_SJIS, g_enc == ENC_SJIS ? ID_ENC_SJIS : ID_ENC_UTF8, MF_BYCOMMAND);
     Caption_Redraw(g_main);
 }
 
@@ -234,7 +371,7 @@ static int LoadImageTab(const wchar_t *path)
     }
     SetDocument("", 0);
     Sci(SCI_SETREADONLY, 1, 0);
-    g_bom = 0;
+    g_enc = 0;
     wcscpy_s(g_path, MAX_PATH, path);
     GetStamp(path, &Tabs_Edit(Tabs_Current())->disk);
     Tabs_Edit(Tabs_Current())->unsynced = 0;
@@ -251,7 +388,7 @@ static int LoadDocument(const wchar_t *path)
     DWORD read = 0;
     char *data, *text, *lf;
     size_t len;
-    int bom;
+    int enc, inexact;
     FileStamp stamp;
 
     if (Image_IsImage(path))
@@ -282,29 +419,29 @@ static int LoadDocument(const wchar_t *path)
     data[read] = '\0';
     stamp.hash = Hash(HASH_START, data, read);
 
-    bom = read >= 3 && memcmp(data, "\xEF\xBB\xBF", 3) == 0;
-    text = data + (bom ? 3 : 0);
-    len = read - (bom ? 3 : 0);
-
-    /* Refuse non UTF-8 so that saving never corrupts the file */
-    if (len && (memchr(text, '\0', len) ||
-                !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, (int)len, NULL, 0)))
+    if (!Decode(data, read, &text, &len, &enc, &inexact))
     {
         free(data);
-        Error(L"UTF-8以外のファイル(Shift_JISやバイナリなど)には、まだ対応していません。");
+        Error(L"UTF-8とShift_JIS以外のファイル(UTF-16やバイナリなど)には、まだ対応していません。");
         return 0;
     }
+    free(data);
 
     lf = strchr(text, '\n');
     Sci(SCI_SETEOLMODE, (lf && (lf == text || lf[-1] != '\r')) ? SC_EOL_LF : SC_EOL_CRLF, 0);
     Tabs_Edit(Tabs_Current())->disk = stamp;
     Tabs_Edit(Tabs_Current())->unsynced = 0;
+    g_enc = enc; /* before SetDocument, which updates the title */
     SetDocument(text, len);
-    free(data);
-    g_bom = bom;
+    free(text);
     wcscpy_s(g_path, MAX_PATH, path);
     g_lang = Lang_Apply(g_edit, g_create, g_path);
     UpdateTitle();
+    if (inexact)
+    {
+        Cloak(FALSE);
+        MessageBoxW(g_main, L"このファイルには、保存すると内部の番号が変わる文字があります(見た目は同じです)。", L"PromEditor", MB_ICONINFORMATION);
+    }
     return 1;
 }
 
@@ -315,8 +452,10 @@ static void TrimLineEnds(const wchar_t *path)
     sptr_t i, lines = Sci(SCI_GETLINECOUNT, 0, 0);
     sptr_t caret = Sci(SCI_LINEFROMPOSITION, Sci(SCI_GETCURRENTPOS, 0, 0), 0);
 
-    /* two trailing spaces are a line break in Markdown */
-    if (ext && (!_wcsicmp(ext, L".md") || !_wcsicmp(ext, L".markdown")))
+    /* two trailing spaces are a line break in Markdown;
+       in CSV and TSV, trailing spaces and tabs are data */
+    if (ext && (!_wcsicmp(ext, L".md") || !_wcsicmp(ext, L".markdown") ||
+                !_wcsicmp(ext, L".csv") || !_wcsicmp(ext, L".tsv")))
         return;
     Sci(SCI_BEGINUNDOACTION, 0, 0);
     for (i = 0; i < lines; i++)
@@ -339,22 +478,28 @@ static void TrimLineEnds(const wchar_t *path)
 }
 
 /* Write to a temporary file first, then swap it in */
-static int WriteDocument(const wchar_t *path)
+static int WriteDocument(const wchar_t *path, ULONGLONG *hash)
 {
     wchar_t tmp[MAX_PATH + 16];
-    DWORD len = (DWORD)Sci(SCI_GETLENGTH, 0, 0), written = 0;
-    const char *text = (const char *)Sci(SCI_GETCHARACTERPOINTER, 0, 0);
+    DWORD written = 0;
+    char *data;
+    size_t size;
     HANDLE f;
-    int ok = 1;
+    int ok;
+
+    if (Encode((const char *)Sci(SCI_GETCHARACTERPOINTER, 0, 0), (size_t)Sci(SCI_GETLENGTH, 0, 0), g_enc, &data, &size) != 1)
+        return 0;
+    *hash = Hash(HASH_START, data, size);
 
     swprintf_s(tmp, ARRAYSIZE(tmp), L"%s.promtmp", path);
     f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE)
+    {
+        free(data);
         return 0;
-    if (g_bom)
-        ok = WriteFile(f, "\xEF\xBB\xBF", 3, &written, NULL) && written == 3;
-    if (ok)
-        ok = WriteFile(f, text, len, &written, NULL) && written == len;
+    }
+    ok = WriteFile(f, data, (DWORD)size, &written, NULL) && written == size;
+    free(data);
     if (ok)
         ok = FlushFileBuffers(f);
     CloseHandle(f);
@@ -385,6 +530,8 @@ static int AskPath(wchar_t *path, int save)
 static int Save(int saveAs)
 {
     wchar_t path[MAX_PATH];
+    ULONGLONG hash;
+    int old;
 
     if (Image_IsImage(g_path))
         return 1; /* view only: nothing to save */
@@ -411,9 +558,25 @@ static int Save(int saveAs)
                                    L"PromEditor", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
             return 0;
     }
-    TrimLineEnds(path);
-    if (!WriteDocument(path))
+    old = g_enc;
+    if (g_enc == ENC_SJIS)
     {
+        char *data = NULL;
+        size_t size;
+        int fits = Encode((const char *)Sci(SCI_GETCHARACTERPOINTER, 0, 0), (size_t)Sci(SCI_GETLENGTH, 0, 0), g_enc, &data, &size);
+        free(data);
+        if (!fits)
+        {
+            if (MessageBoxW(g_main, L"Shift_JISで表せない文字(絵文字など)があります。\n\nOK: UTF-8で保存する\nキャンセル: 保存を中止する",
+                            L"PromEditor", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
+                return 0;
+            g_enc = ENC_UTF8;
+        }
+    }
+    TrimLineEnds(path);
+    if (!WriteDocument(path, &hash))
+    {
+        g_enc = old;
         Error(L"保存に失敗しました。");
         return 0;
     }
@@ -422,8 +585,7 @@ static int Save(int saveAs)
     {
         Tab *t = Tabs_Edit(Tabs_Current());
         GetStamp(path, &t->disk);
-        t->disk.hash = Hash(Hash(HASH_START, "\xEF\xBB\xBF", g_bom ? 3 : 0),
-                            (const void *)Sci(SCI_GETCHARACTERPOINTER, 0, 0), (size_t)Sci(SCI_GETLENGTH, 0, 0));
+        t->disk.hash = hash;
         t->unsynced = 0;
     }
     Sci(SCI_SETSAVEPOINT, 0, 0);
@@ -475,23 +637,22 @@ static int ConfirmDiscard(void)
 static void Reload(const char *data, DWORD size)
 {
     Tab *t = Tabs_Edit(Tabs_Current());
-    int bom = size >= 3 && !memcmp(data, "\xEF\xBB\xBF", 3);
-    const char *text = data + (bom ? 3 : 0), *lf;
-    size_t len = size - (bom ? 3 : 0);
+    char *text, *lf;
+    size_t len;
+    int enc, inexact;
     sptr_t pos = Sci(SCI_GETCURRENTPOS, 0, 0), top = Sci(SCI_GETFIRSTVISIBLELINE, 0, 0);
     sptr_t line = Sci(SCI_LINEFROMPOSITION, pos, 0), column = Sci(SCI_GETCOLUMN, pos, 0);
 
-    if (len && (memchr(text, '\0', len) ||
-                !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, (int)len, NULL, 0)))
+    if (!Decode(data, size, &text, &len, &enc, &inexact))
     {
         t->unsynced = UNSYNCED_KEPT;
         UpdateTitle();
-        Error(L"ファイルがUTF-8以外の内容に変わったため、読み直しませんでした。");
+        Error(L"ファイルがUTF-8でもShift_JISでもない内容に変わったため、読み直しませんでした。");
         return;
     }
     lf = strchr(text, '\n');
     Sci(SCI_SETEOLMODE, (lf && (lf == text || lf[-1] != '\r')) ? SC_EOL_LF : SC_EOL_CRLF, 0);
-    g_bom = bom;
+    g_enc = enc;
     t->unsynced = 0;
     Sci(SCI_BEGINUNDOACTION, 0, 0);
     Sci(SCI_CLEARALL, 0, 0);
@@ -500,6 +661,7 @@ static void Reload(const char *data, DWORD size)
     Sci(SCI_SETSAVEPOINT, 0, 0);
     Sci(SCI_GOTOPOS, Sci(SCI_FINDCOLUMN, line, column), 0);
     Sci(SCI_SETFIRSTVISIBLELINE, top, 0);
+    free(text);
     UpdateTitle();
 }
 
@@ -586,7 +748,7 @@ static void SwitchTab(int index)
     Tabs_Select(index);
     t = Tabs_Get(Tabs_Current());
     wcscpy_s(g_path, MAX_PATH, t->path);
-    g_bom = t->bom;
+    g_enc = t->bom;
     /* these belong to the document, so set them again */
     Sci(SCI_SETCODEPAGE, SC_CP_UTF8, 0);
     Sci(SCI_SETTABWIDTH, 4, 0);
@@ -596,6 +758,8 @@ static void SwitchTab(int index)
     if (Image_IsImage(g_path))
         Image_Load(g_path); /* the view shows a message if this fails */
     Layout();
+    MarkCaretLine(GetFocus() == g_edit);
+    HighlightBrace();
     PostMessageW(g_main, WM_APP_DISK, 0, 0);
 }
 
@@ -746,7 +910,8 @@ static void DrawStatus(HWND hwnd)
     }
     swprintf_s(text, ARRAYSIZE(text), L"行 %d、列 %d      %s      %s      %s",
                (int)Sci(SCI_LINEFROMPOSITION, pos, 0) + 1, (int)Sci(SCI_GETCOLUMN, pos, 0) + 1,
-               g_bom ? L"UTF-8 (BOM)" : L"UTF-8",
+               g_enc == ENC_SJIS ? L"Shift_JIS" : g_enc ? L"UTF-8 (BOM)"
+                                                        : L"UTF-8",
                Sci(SCI_GETEOLMODE, 0, 0) == SC_EOL_LF ? L"LF" : L"CRLF", g_lang);
     oldFont = SelectObject(dc, Ui_Font());
     SetBkMode(dc, TRANSPARENT);
@@ -888,6 +1053,20 @@ static void AddTerminal(int split)
         Terminal_New(TerminalDir());
 }
 
+/* the encoding to save with from now on */
+static void SetEncoding(int sjis)
+{
+    Tab *t = Tabs_Edit(Tabs_Current());
+    if (Image_IsImage(g_path) || sjis == (g_enc == ENC_SJIS))
+        return;
+    g_enc = sjis ? ENC_SJIS : ENC_UTF8;
+    if (g_path[0] || Sci(SCI_GETLENGTH, 0, 0))
+        t->unsynced = UNSYNCED_ENCODING;
+    t->rev++; /* the backup stores it */
+    UpdateTitle();
+    InvalidateRect(g_main, NULL, FALSE);
+}
+
 static void Command(int id)
 {
     wchar_t path[MAX_PATH] = L"";
@@ -978,6 +1157,10 @@ static void Command(int id)
     case ID_SAVEAS:
         Save(1);
         break;
+    case ID_ENC_UTF8:
+    case ID_ENC_SJIS:
+        SetEncoding(id == ID_ENC_SJIS);
+        break;
     case ID_EXIT:
         SendMessageW(g_main, WM_CLOSE, 0, 0);
         break;
@@ -993,6 +1176,12 @@ static HMENU CreateMainMenu(void)
     AppendMenuW(file, MF_STRING, ID_CLOSEFOLDER, L"フォルダーを閉じる(&L)");
     AppendMenuW(file, MF_STRING, ID_SAVE, L"保存(&S)\tCtrl+S");
     AppendMenuW(file, MF_STRING, ID_SAVEAS, L"名前を付けて保存(&A)...\tCtrl+Shift+S");
+    {
+        HMENU enc = CreatePopupMenu();
+        AppendMenuW(enc, MF_STRING, ID_ENC_UTF8, L"UTF-8");
+        AppendMenuW(enc, MF_STRING, ID_ENC_SJIS, L"Shift_JIS");
+        AppendMenuW(file, MF_POPUP, (UINT_PTR)enc, L"文字コード(&E)");
+    }
     AppendMenuW(file, MF_SEPARATOR, 0, NULL);
     AppendMenuW(file, MF_STRING, ID_CLOSETAB, L"タブを閉じる(&C)\tCtrl+W");
     AppendMenuW(file, MF_STRING, ID_EXIT, L"終了(&X)");
@@ -1090,7 +1279,7 @@ static int RestoreBackup(const Backup *b)
         OpenInTab(path);
         if (_wcsicmp(g_path, path))
             path = L""; /* cannot be opened any more */
-        else if ((size_t)Sci(SCI_GETLENGTH, 0, 0) == b->len &&
+        else if (b->bom == g_enc && (size_t)Sci(SCI_GETLENGTH, 0, 0) == b->len &&
                  !memcmp((const char *)Sci(SCI_GETCHARACTERPOINTER, 0, 0), b->text, b->len))
             return 1; /* already saved */
     }
@@ -1102,7 +1291,7 @@ static int RestoreBackup(const Backup *b)
         g_lang = Lang_Apply(g_edit, g_create, g_path);
         UpdateTitle();
     }
-    g_bom = b->bom;
+    g_enc = b->bom;
     Sci(SCI_SETEOLMODE, b->eol, 0);
     Sci(SCI_BEGINUNDOACTION, 0, 0);
     Sci(SCI_CLEARALL, 0, 0);
@@ -1203,10 +1392,125 @@ static void QueueDrop(HDROP drop)
     SetForegroundWindow(g_main);
 }
 
-/* Scintilla's drop target takes text only. Ours takes files and passes the rest on. */
+/* the highlight shown while files are dragged over the window: a tint and a small label.
+   Both are click-through layered windows, so drops still reach what is underneath. */
+static HWND g_tint, g_hint;
+static const wchar_t *g_hintText;
+
+static LRESULT CALLBACK HintProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    PAINTSTRUCT ps;
+    RECT r;
+    HDC dc;
+    HGDIOBJ old;
+
+    if (msg != WM_PAINT)
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    dc = BeginPaint(hwnd, &ps);
+    GetClientRect(hwnd, &r);
+    SetDCBrushColor(dc, hwnd == g_tint ? RGB(97, 175, 239) : RGB(35, 38, 46));
+    FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, RGB(97, 175, 239));
+    FrameRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+    InflateRect(&r, -1, -1);
+    FrameRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+    if (hwnd == g_hint)
+    {
+        old = SelectObject(dc, Ui_Font());
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(230, 232, 238));
+        DrawTextW(dc, g_hintText, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, old);
+    }
+    EndPaint(hwnd, &ps);
+    return 0;
+}
+
+static HWND HintWindow(BYTE alpha)
+{
+    int round = 2; /* DWMWCP_ROUND */
+    HWND w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                             L"PromEditorDrop", L"", WS_POPUP, 0, 0, 0, 0, g_main, NULL, GetModuleHandleW(NULL), NULL);
+    SetLayeredWindowAttributes(w, 0, alpha, LWA_ALPHA);
+    if (alpha > 128)
+        DwmSetWindowAttribute(w, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &round, sizeof(round));
+    return w;
+}
+
+static void HideDropHint(void)
+{
+    ShowWindow(g_tint, SW_HIDE);
+    ShowWindow(g_hint, SW_HIDE);
+}
+
+/* over the tree for folders, otherwise over the editor */
+static void ShowDropHint(int folder)
+{
+    RECT r, term;
+    POINT origin = {0, 0};
+    int width = folder ? 240 : 160, x, y;
+
+    GetClientRect(g_main, &r);
+    r.bottom -= STATUS;
+    r.top = CAPTION + TABS_H;
+    if (folder && g_showTree)
+    {
+        r.top = CAPTION;
+        r.right = g_treeWidth;
+    }
+    else
+    {
+        r.left = g_showTree ? g_treeWidth + SPLIT : SPLIT;
+        if (g_showTerm && GetWindowRect(g_term, &term))
+        {
+            ScreenToClient(g_main, (POINT *)&term);
+            r.bottom = term.top;
+        }
+    }
+    ClientToScreen(g_main, &origin);
+    OffsetRect(&r, origin.x, origin.y);
+    g_hintText = folder ? L"ドロップしてフォルダーを開く" : L"ドロップして開く";
+    if (width > r.right - r.left)
+        width = r.right - r.left; /* a narrow tree */
+    x = (r.left + r.right - width) / 2;
+    y = (r.top + r.bottom - 36) / 2;
+    SetWindowPos(g_tint, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_hint, HWND_TOP, x, y, width, 36, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    RedrawWindow(g_tint, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+    RedrawWindow(g_hint, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+}
+
+/* OLE drop targets: one for the window, and one for the editor, because Scintilla's
+   own takes text only. The editor's passes everything but files on to Scintilla's. */
 static IDropTarget *g_sciDrop;
+static IDropTarget g_editDrop, g_windowDrop;
 static int g_dragFiles;
 static FORMATETC g_hdrop = {CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+
+/* 1 if everything dragged is a folder */
+static int OnlyFolders(IDataObject *data)
+{
+    STGMEDIUM medium;
+    UINT i, count;
+    wchar_t path[MAX_PATH];
+    int folders = 0;
+
+    if (data->lpVtbl->GetData(data, &g_hdrop, &medium) != S_OK)
+        return 0;
+    count = DragQueryFileW((HDROP)medium.hGlobal, 0xFFFFFFFF, NULL, 0);
+    for (i = 0; i < count; i++)
+    {
+        DWORD attr;
+        if (!DragQueryFileW((HDROP)medium.hGlobal, i, path, MAX_PATH))
+            break;
+        attr = GetFileAttributesW(path);
+        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY))
+            break;
+    }
+    folders = count && i == count;
+    ReleaseStgMedium(&medium);
+    return folders;
+}
 
 static HRESULT STDMETHODCALLTYPE DropQuery(IDropTarget *self, REFIID id, void **out)
 {
@@ -1222,42 +1526,49 @@ static HRESULT STDMETHODCALLTYPE DropQuery(IDropTarget *self, REFIID id, void **
 static ULONG STDMETHODCALLTYPE DropRef(IDropTarget *self)
 {
     (void)self;
-    return 1; /* static object */
+    return 1; /* static objects */
 }
 
 static HRESULT STDMETHODCALLTYPE DropEnter(IDropTarget *self, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect)
 {
-    (void)self;
     g_dragFiles = data->lpVtbl->QueryGetData(data, &g_hdrop) == S_OK;
-    if (!g_dragFiles)
+    if (!g_dragFiles && self == &g_editDrop)
         return g_sciDrop->lpVtbl->DragEnter(g_sciDrop, data, keys, pt, effect);
+    if (!g_dragFiles || !IsWindowEnabled(g_main))
+    {
+        g_dragFiles = g_dragFiles ? -1 : 0; /* -1: refused while a dialog is open */
+        *effect = DROPEFFECT_NONE;
+        return S_OK;
+    }
     *effect &= DROPEFFECT_COPY; /* never "move": Explorer would delete the file */
+    ShowDropHint(OnlyFolders(data));
     return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE DropOver(IDropTarget *self, DWORD keys, POINTL pt, DWORD *effect)
 {
-    (void)self;
-    if (!g_dragFiles)
+    if (!g_dragFiles && self == &g_editDrop)
         return g_sciDrop->lpVtbl->DragOver(g_sciDrop, keys, pt, effect);
-    *effect &= DROPEFFECT_COPY;
+    *effect &= g_dragFiles > 0 ? DROPEFFECT_COPY : DROPEFFECT_NONE;
     return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE DropLeave(IDropTarget *self)
 {
-    (void)self;
-    return g_dragFiles ? S_OK : g_sciDrop->lpVtbl->DragLeave(g_sciDrop);
+    if (!g_dragFiles && self == &g_editDrop)
+        return g_sciDrop->lpVtbl->DragLeave(g_sciDrop);
+    HideDropHint();
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE DropDone(IDropTarget *self, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect)
 {
     STGMEDIUM medium;
-    (void)self;
-    if (!g_dragFiles)
+    if (!g_dragFiles && self == &g_editDrop)
         return g_sciDrop->lpVtbl->Drop(g_sciDrop, data, keys, pt, effect);
-    *effect &= DROPEFFECT_COPY;
-    if (data->lpVtbl->GetData(data, &g_hdrop, &medium) == S_OK)
+    HideDropHint();
+    *effect &= g_dragFiles > 0 ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    if (g_dragFiles > 0 && data->lpVtbl->GetData(data, &g_hdrop, &medium) == S_OK)
     {
         QueueDrop((HDROP)medium.hGlobal);
         ReleaseStgMedium(&medium);
@@ -1266,18 +1577,25 @@ static HRESULT STDMETHODCALLTYPE DropDone(IDropTarget *self, IDataObject *data, 
 }
 
 static IDropTargetVtbl g_dropVtbl = {DropQuery, DropRef, DropRef, DropEnter, DropOver, DropLeave, DropDone};
-static IDropTarget g_drop = {&g_dropVtbl};
+static IDropTarget g_editDrop = {&g_dropVtbl}, g_windowDrop = {&g_dropVtbl};
 
 static void AcceptFiles(void)
 {
-    DragAcceptFiles(g_main, TRUE); /* everywhere except the editor */
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = HintProc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"PromEditorDrop";
+    RegisterClassW(&wc);
+    g_tint = HintWindow(55);
+    g_hint = HintWindow(240);
+    RegisterDragDrop(g_main, &g_windowDrop); /* everywhere except the editor */
     /* the property is where OLE keeps the registered target */
     g_sciDrop = (IDropTarget *)GetPropW(g_edit, L"OleDropTargetInterface");
     if (!g_sciDrop)
         return;
     g_sciDrop->lpVtbl->AddRef(g_sciDrop);
     RevokeDragDrop(g_edit);
-    RegisterDragDrop(g_edit, &g_drop);
+    RegisterDragDrop(g_edit, &g_editDrop);
 }
 
 /* hand the paths to the frontmost running editor; 0 if there is none */
@@ -1354,9 +1672,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         else if (hdr->code == SCN_CHARADDED)
             AutoEdit_CharAdded(g_edit, ((SCNotification *)lp)->ch);
+        else if ((hdr->code == SCN_FOCUSIN || hdr->code == SCN_FOCUSOUT) && hdr->hwndFrom == g_edit)
+            MarkCaretLine(hdr->code == SCN_FOCUSIN);
         else if (hdr->code == SCN_UPDATEUI)
         {
             RECT r;
+            MarkCaretLine(GetFocus() == g_edit);
+            HighlightBrace();
             Colors_Update(g_edit);
             Minimap_Update();
             GetClientRect(hwnd, &r);
@@ -1386,10 +1708,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             CheckDisk();
         else if (wp == TIMER_OPEN)
             OpenQueued();
-        return 0;
-    case WM_DROPFILES:
-        QueueDrop((HDROP)wp);
-        DragFinish((HDROP)wp);
         return 0;
     case WM_COPYDATA:
     {
@@ -1511,6 +1829,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_termFocus = 0;
         return 0;
     case WM_DESTROY:
+        RevokeDragDrop(hwnd);
         Backup_Shutdown();
         Terminal_Shutdown();
         PostQuitMessage(0);
