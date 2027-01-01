@@ -10,6 +10,7 @@
 #include "ui.h"
 #include "run.h"
 #include "image.h"
+#include "browser.h"
 #include "theme.h"
 
 #define TAB_MAX_W 240
@@ -196,6 +197,7 @@ void Tabs_MakeWelcome(void)
     sptr_t old = t->doc, doc = Sci(SCI_CREATEDOCUMENT, 0, 0);
     if (!doc)
         return;
+    Browser_Close(t->web);
     memset(t, 0, sizeof(*t));
     t->doc = doc;
     t->groups = 1 << g_side;
@@ -286,6 +288,7 @@ void Tabs_Remove(int index)
     if (index == g_cur || index < 0 || index >= g_count)
         return;
     Forget(g_tabs[index].doc);
+    Browser_Close(g_tabs[index].web); /* 0 for other tabs: nothing happens */
     Sci(SCI_RELEASEDOCUMENT, 0, g_tabs[index].doc);
     memmove(&g_tabs[index], &g_tabs[index + 1], (g_count - index - 1) * sizeof(Tab));
     g_count--;
@@ -311,6 +314,7 @@ static const wchar_t *NameOf(const Tab *t)
     const wchar_t *slash = wcsrchr(t->path, L'\\');
     return t->page == PAGE_WELCOME    ? L"ようこそ"
            : t->page == PAGE_SETTINGS ? L"設定"
+           : t->page == PAGE_BROWSER  ? Browser_Title(t->web)
            : !t->path[0]              ? L"無題"
            : slash                    ? slash + 1
                                       : t->path;
@@ -500,8 +504,25 @@ static void BranchIcon(HDC dc, const RECT *r, COLORREF color)
     MoveToEx(dc, x + 3, y - 2, NULL);
     LineTo(dc, x - 3, y + 3);
     for (i = 0; i < 3; i++)
-        Ellipse(dc, x + dot[i].x - 2, y + dot[i].y - 2, x + dot[i].x + 3, y + dot[i].y + 3);
+        Ellipse(dc, x + dot[i].x - 2, y + dot[i].y - 2, x + dot[i].x + 2, y + dot[i].y + 2);
     RestoreDC(dc, saved);
+}
+
+/* a thick down arrow: a 3 pixel shaft and a pointed head, row by row */
+static void ArrowIcon(HDC dc, const RECT *r, COLORREF color)
+{
+    int x = (r->left + r->right) / 2, y = (r->top + r->bottom) / 2, i;
+    HBRUSH brush = (HBRUSH)GetStockObject(DC_BRUSH);
+    COLORREF before = SetDCBrushColor(dc, color);
+    RECT part = {x - 1, y - 5, x + 2, y + 1};
+
+    FillRect(dc, &part, brush);
+    for (i = 0; i < 5; i++)
+    {
+        SetRect(&part, x - 4 + i, y + 1 + i, x + 5 - i, y + 2 + i);
+        FillRect(dc, &part, brush);
+    }
+    SetDCBrushColor(dc, before);
 }
 
 void Tabs_FileIcon(HDC dc, const wchar_t *path, RECT *r)
@@ -530,8 +551,8 @@ void Tabs_FileIcon(HDC dc, const wchar_t *path, RECT *r)
         {L".scss", L"#", RAW_RGB(184, 120, 220)},
         {L".less", L"#", RAW_RGB(184, 120, 220)},
         {L".json", L"{}", RAW_RGB(212, 168, 75)},
-        {L".md", L"\x2193", RAW_RGB(66, 150, 245)}, /* a blue down arrow */
-        {L".markdown", L"\x2193", RAW_RGB(66, 150, 245)},
+        {L".md", L" ", RAW_RGB(66, 150, 245)}, /* a blue down arrow, drawn by ArrowIcon */
+        {L".markdown", L" ", RAW_RGB(66, 150, 245)},
         {L".java", L"J", RAW_RGB(224, 108, 90)},
         {L".go", L"Go", RAW_RGB(80, 200, 220)},
         {L".rs", L"Rs", RAW_RGB(222, 145, 100)},
@@ -591,18 +612,23 @@ void Tabs_FileIcon(HDC dc, const wchar_t *path, RECT *r)
                 break;
         }
     }
-    if (!mark && Image_IsImage(path))
+    if (!mark && Image_IsImage(path) && !Image_IsUnreadable(path))
         color = RGB(197, 134, 192);
     if (mark && !mark[0])
     {
         BranchIcon(dc, r, color);
         return;
     }
+    if (mark && mark[0] == L' ')
+    {
+        ArrowIcon(dc, r, color);
+        return;
+    }
     SetTextColor(dc, color); /* other files keep the caller's color */
     SelectObject(dc, !mark ? IconFont() : mark[1] ? MarkFont()
                                                   : LetterFont());
     if (!mark)
-        mark = Image_IsImage(path) ? L"\xEB9F" : L"\xE7C3"; /* picture, page */
+        mark = Image_IsImage(path) && !Image_IsUnreadable(path) ? L"\xEB9F" : L"\xE7C3"; /* picture, page */
     if (ext && !_wcsicmp(ext, L".ico"))
     {
         mark = L"\xE735"; /* star */
@@ -685,8 +711,11 @@ static void Paint(HWND hwnd)
         else if (w >= 50 && t->page)
         {
             SelectObject(dc, IconFont());
-            DrawTextW(dc, t->page == PAGE_SETTINGS ? L"\xE713" : L"\xE80F", -1, &part,
-                      DT_CENTER | DT_VCENTER | DT_SINGLELINE); /* gear, home */
+            DrawTextW(dc,
+                      t->page == PAGE_SETTINGS  ? L"\xE713"
+                      : t->page == PAGE_BROWSER ? L"\xE774"
+                                                : L"\xE80F",
+                      -1, &part, DT_CENTER | DT_VCENTER | DT_SINGLELINE); /* gear, globe, home */
             SelectObject(dc, Ui_Font());
         }
         else if (w >= 50)

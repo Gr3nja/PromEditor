@@ -11,6 +11,8 @@
 #include "vterm.h"
 #include "terminal.h"
 #include "ui.h"
+#include "errline.h"
+#include "palette.h" /* WM_APP_JUMP */
 
 #define HEAD 30 /* tab strip, as tall as the editor's; drag it to resize */
 #define PAD 10  /* left and right margin inside a pane */
@@ -821,6 +823,68 @@ static void PointToCell(Term *s, LPARAM lp, int *line, int *col)
     *line = s->total - s->scroll + row;
 }
 
+/* the text of one row; returns 1 if it is filled to the right edge (it wraps) */
+static int RowText(Term *s, int line, wchar_t *out, int *n, int cap)
+{
+    VTermScreenCell cell;
+    int col = 0, full = 0;
+    while (col < s->cols && *n + 2 * VTERM_MAX_CHARS_PER_CELL < cap && GetCell(s, line, col, &cell))
+    {
+        int len = Utf16(&cell, out + *n);
+        full = len && out[*n] != L' ';
+        if (!len)
+            out[*n] = L' ', len = 1;
+        *n += len;
+        col += cell.width > 1 ? cell.width : 1;
+    }
+    out[*n] = 0;
+    return full;
+}
+
+static int IsFile(const wchar_t *path)
+{
+    DWORD a = GetFileAttributesW(path);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* Ctrl+click on a message: open its file at that line. Returns 0 if there is none */
+static int JumpToError(Term *s, int line)
+{
+    wchar_t text[4096], prompt[1024], cwd[MAX_PATH], path[MAX_PATH], full[MAX_PATH];
+    int first = line, last = s->total + s->rows, oldest = s->total - s->count, n, i, number;
+
+    for (i = 0; i < 4 && first > oldest; i++, first--)
+    {
+        n = 0;
+        if (!RowText(s, first - 1, prompt, &n, ARRAYSIZE(prompt)))
+            break;
+    }
+    for (n = 0, i = first; i < last && i < first + 8; i++)
+        if (!RowText(s, i, text, &n, ARRAYSIZE(text)))
+            break;
+    /* relative names: the folder in the nearest PowerShell prompt above */
+    wcsncpy_s(cwd, MAX_PATH, s->startDir, _TRUNCATE);
+    for (i = first - 1; i >= oldest; i--)
+    {
+        wchar_t *end;
+        n = 0;
+        RowText(s, i, prompt, &n, ARRAYSIZE(prompt));
+        if (!wcsncmp(prompt, L"PS ", 3) && (end = wcschr(prompt, L'>')) != NULL)
+        {
+            *end = 0;
+            wcsncpy_s(cwd, MAX_PATH, prompt + 3, _TRUNCATE);
+            break;
+        }
+    }
+    if (!ErrLine_Parse(text, cwd, IsFile, path, MAX_PATH, &number))
+        return 0;
+    n = (int)GetFullPathNameW(path, MAX_PATH, full, NULL); /* removes ".." */
+    if (!n || n >= MAX_PATH)
+        return 0;
+    SendMessageW(GetParent(g_panel), WM_APP_JUMP, number, (LPARAM)full);
+    return 1;
+}
+
 static void FocusNeighbour(Term *s, int step)
 {
     int i;
@@ -910,6 +974,13 @@ static LRESULT CALLBACK PaneProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         {
             PostMessageW(g_panel, MSG_CLOSE, 0, (LPARAM)hwnd);
             return 0;
+        }
+        if (wp & MK_CONTROL)
+        {
+            int line, col;
+            PointToCell(s, lp, &line, &col);
+            if (JumpToError(s, line))
+                return 0;
         }
         s->selecting = 1;
         s->hasSel = 0;

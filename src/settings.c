@@ -26,17 +26,19 @@
 #define SWITCH_H 26
 #define THEME_H 118
 #define ANIM_MS 160.0f
+#define ENGINE_H 52
 
 /* grays only: the first for light pages, the second for the dark theme */
 #define INK(light, dark) (Theme_Dark(1) ? RAW_RGB(dark, dark, dark) : RAW_RGB(light, light, light))
 
 static HWND g_main, g_view;
 static HFONT g_title, g_bold, g_small;
-static Prefs g_prefs = {14, 4, 1, 1, 1, THEME_DARK, 1};
-static RECT g_cards[5], g_rows[ROWS];
+static Prefs g_prefs = {14, 4, 1, 1, 1, THEME_DARK, 1, 0, ENGINE_GOOGLE};
+static RECT g_cards[6], g_rows[ROWS];
 static int g_hot = -1, g_scroll, g_content;
 static int g_target;      /* where the scroll is gliding to */
-static ULONGLONG g_frame; /* when the last step was taken */
+static double g_frame;    /* when the last step was taken */
+static void Redraw(void); /* also drops the picture cached for scrolling */
 static float g_knob[ROWS];
 static HFONT g_name;
 static int IniPath(wchar_t *path, int createDir);
@@ -170,12 +172,12 @@ static void Record(WORD key)
         }
         if (g_warn[0])
         {
-            InvalidateRect(g_view, NULL, FALSE);
+            Redraw();
             return; /* still waiting */
         }
     }
     g_recording = -1;
-    InvalidateRect(g_view, NULL, FALSE);
+    Redraw();
 }
 
 static void KeyRows(HDC dc)
@@ -256,6 +258,9 @@ void Settings_Load(void)
     g_prefs.theme = Read(path, L"theme", THEME_DARK);
     if (g_prefs.theme < THEME_LIGHT || g_prefs.theme > THEME_MODERN)
         g_prefs.theme = THEME_DARK;
+    g_prefs.engine = Read(path, L"engine", ENGINE_GOOGLE);
+    if (g_prefs.engine < 0 || g_prefs.engine >= ENGINES)
+        g_prefs.engine = ENGINE_GOOGLE;
 }
 
 static void Save(void)
@@ -270,6 +275,27 @@ static void Save(void)
     Write(path, L"trimOnSave", g_prefs.trimOnSave);
     Write(path, L"wordWrap", g_prefs.wordWrap);
     Write(path, L"theme", g_prefs.theme);
+    Write(path, L"engine", g_prefs.engine);
+}
+
+/* the whole page is drawn once and then only copied, until something changes */
+static HDC g_cacheDC;
+static HBITMAP g_cacheBmp, g_cacheOld;
+
+static void DropCache(void)
+{
+    if (!g_cacheDC)
+        return;
+    SelectObject(g_cacheDC, g_cacheOld);
+    DeleteObject(g_cacheBmp);
+    DeleteDC(g_cacheDC);
+    g_cacheDC = NULL;
+}
+
+static void Redraw(void)
+{
+    DropCache();
+    InvalidateRect(g_view, NULL, FALSE);
 }
 
 /* one centered column: theme, preview, editor, saving */
@@ -299,6 +325,8 @@ static void Arrange(void)
         int top = c->top + 4 + (i < 4 ? i : i - 4) * ROW_H;
         SetRect(&g_rows[i], c->left + 6, top, c->right - 6, top + ROW_H);
     }
+    SetRect(&g_cards[5], left, y + CARD_HEAD, left + width, y + CARD_HEAD + ENGINE_H);
+    y = g_cards[5].bottom + GAP;
     SetRect(&g_cards[4], left, y + CARD_HEAD, left + width, y + CARD_HEAD + (g_shown + 1) * KEY_H + 8);
     g_content = g_cards[4].bottom + g_scroll + MARGIN;
 }
@@ -444,6 +472,35 @@ static void Themes(HDC dc)
     }
 }
 
+/* one of the search engines, side by side */
+static RECT Engine(int i)
+{
+    const RECT *c = &g_cards[5];
+    int w = (c->right - c->left - 12) / ENGINES, x = c->left + 6 + i * w;
+    RECT r = {x, c->top + 6, x + w, c->bottom - 6};
+    return r;
+}
+
+static void Engines(HDC dc)
+{
+    static const wchar_t *names[ENGINES] = {L"Google", L"Bing", L"DuckDuckGo", L"Yahoo! JAPAN"};
+    RECT r = g_cards[5];
+    int i;
+    Round(dc, &r, 14, BACK, INK(228, 48));
+    SetRect(&r, r.left + 2, r.top - CARD_HEAD, r.right, r.top - 6);
+    Text(dc, g_bold, INK(20, 235), L"ブラウザー", r, DT_LEFT);
+    Text(dc, g_small, INK(120, 140), L"既定の検索エンジン(新しいタブと検索で使う)", r, DT_RIGHT);
+    for (i = 0; i < ENGINES; i++)
+    {
+        int on = i == g_prefs.engine;
+        r = Engine(i);
+        if (on)
+            Round(dc, &r, 10, INK(20, 235), INK(20, 235));
+        Text(dc, on ? g_bold : Ui_Font(), on ? INK(255, 20) : INK(115, 145), names[i], r,
+             DT_CENTER | DT_END_ELLIPSIS);
+    }
+}
+
 /* a few lines of code that follow the settings */
 static void Preview(HDC dc, RECT card)
 {
@@ -497,7 +554,8 @@ static void Preview(HDC dc, RECT card)
     DeleteObject(mono);
 }
 
-static void Paint(HWND hwnd)
+/* the page at the current g_scroll; all is the area of the bitmap */
+static void Draw(HDC dc, RECT all)
 {
     static const wchar_t *names[ROWS] = {L"文字の大きさ", L"タブの幅", L"行番号", L"現在の行を強調",
                                          L"ミニマップ", L"行末の空白を削除",
@@ -507,28 +565,10 @@ static void Paint(HWND hwnd)
                                          L"右側に全体の縮図を表示する", L"保存するときに整える",
                                          L"長い行を画面の幅で折り返す"};
     static const wchar_t *heads[4] = {L"エディター", L"表示と保存", L"プレビュー", L"テーマ"};
-    PAINTSTRUCT ps;
-    HDC screen = BeginPaint(hwnd, &ps), dc = CreateCompatibleDC(screen);
-    RECT all, r;
-    HBITMAP bmp;
-    HGDIOBJ oldBmp, oldFont;
+    RECT r;
+    HGDIOBJ oldFont;
     int i;
 
-    Arrange();
-    GetClientRect(hwnd, &all);
-    {
-        /* a DIB lives in memory: Round() reads pixels back, which is very slow
-           from a bitmap held by the display driver */
-        BITMAPINFO info = {0};
-        void *bits;
-        info.bmiHeader.biSize = sizeof(info.bmiHeader);
-        info.bmiHeader.biWidth = all.right;
-        info.bmiHeader.biHeight = -all.bottom;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, NULL, 0);
-    }
-    oldBmp = SelectObject(dc, bmp);
     oldFont = SelectObject(dc, Ui_Font());
     SetDCBrushColor(dc, BACK);
     FillRect(dc, &all, (HBRUSH)GetStockObject(DC_BRUSH));
@@ -579,14 +619,46 @@ static void Paint(HWND hwnd)
             Switch(dc, Control(i, 0), g_knob[i], back);
     }
     KeyRows(dc);
+    Engines(dc);
     Themes(dc);
     Preview(dc, g_cards[2]);
 
-    BitBlt(screen, 0, 0, all.right, all.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, oldFont);
-    SelectObject(dc, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(dc);
+}
+
+static void Paint(HWND hwnd)
+{
+    PAINTSTRUCT ps;
+    HDC screen = BeginPaint(hwnd, &ps);
+    RECT all;
+
+    Arrange();
+    GetClientRect(hwnd, &all);
+    if (!g_cacheDC)
+    {
+        /* a DIB lives in memory: Round() reads pixels back, which is very slow
+           from a bitmap held by the display driver */
+        BITMAPINFO info = {0};
+        void *bits;
+        RECT page = all;
+        int at = g_scroll;
+        if (g_content > page.bottom)
+            page.bottom = g_content;
+        info.bmiHeader.biSize = sizeof(info.bmiHeader);
+        info.bmiHeader.biWidth = page.right;
+        info.bmiHeader.biHeight = -page.bottom;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        g_cacheDC = CreateCompatibleDC(screen);
+        g_cacheBmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, NULL, 0);
+        g_cacheOld = (HBITMAP)SelectObject(g_cacheDC, g_cacheBmp);
+        g_scroll = 0; /* draw from the top of the page */
+        Arrange();
+        Draw(g_cacheDC, page);
+        g_scroll = at;
+        Arrange(); /* the hit areas follow the screen again */
+    }
+    BitBlt(screen, 0, 0, all.right, all.bottom, g_cacheDC, 0, g_scroll, SRCCOPY);
     EndPaint(hwnd, &ps);
 }
 
@@ -628,7 +700,7 @@ static void Click(POINT pt)
     SetFocus(g_view);
     g_recording = -1;
     g_warn[0] = 0;
-    InvalidateRect(g_view, NULL, FALSE);
+    Redraw();
     for (i = 0; i <= g_shown; i++)
     {
         RECT row = KeyRow(i);
@@ -651,6 +723,16 @@ static void Click(POINT pt)
             g_prefs.theme = i;
             Save();
             SendMessageW(g_main, WM_APP_PREFS, 0, 0);
+            return;
+        }
+    }
+    for (i = 0; i < ENGINES; i++)
+    {
+        RECT r = Engine(i);
+        if (PtInRect(&r, pt))
+        {
+            g_prefs.engine = i;
+            Save();
             return;
         }
     }
@@ -686,8 +768,17 @@ static void Click(POINT pt)
         Slide(i);
     }
     Save();
-    InvalidateRect(g_view, NULL, FALSE);
+    Redraw();
     SendMessageW(g_main, WM_APP_PREFS, 0, 0);
+}
+
+/* milliseconds, with fractions */
+static double Now(void)
+{
+    LARGE_INTEGER count, rate;
+    QueryPerformanceCounter(&count);
+    QueryPerformanceFrequency(&rate);
+    return count.QuadPart * 1000.0 / rate.QuadPart;
 }
 
 static void ScrollTo(int to)
@@ -700,7 +791,7 @@ static void ScrollTo(int to)
     to = to > max ? max : to;
     to = to < 0 ? 0 : to;
     if (g_scroll == g_target)
-        g_frame = GetTickCount64() - 16; /* a new glide */
+        g_frame = Now() - 16; /* a new glide */
     g_target = to;
     if (to != g_scroll)
         InvalidateRect(g_view, NULL, FALSE);
@@ -709,14 +800,14 @@ static void ScrollTo(int to)
 /* one step toward the target for each frame, easing out */
 static void Glide(void)
 {
-    ULONGLONG now;
+    double now;
     int left, step;
     if (g_scroll == g_target)
         return;
     DwmFlush();
-    now = GetTickCount64();
+    now = Now();
     left = g_target - g_scroll;
-    step = (int)(left * (1.0f - expf(-(float)(now - g_frame) / 45.0f)));
+    step = (int)(left * (1.0f - expf(-(float)(now - g_frame) / 70.0f)));
     g_frame = now;
     g_scroll += step ? step : left > 0 ? 1
                                        : -1;
@@ -736,7 +827,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 1;
     case WM_SIZE:
         ScrollTo(g_scroll);
-        InvalidateRect(hwnd, NULL, FALSE);
+        Redraw();
         return 0;
     case WM_MOUSEWHEEL:
         ScrollTo(g_target - GET_WHEEL_DELTA_WPARAM(wp) * 2 / 3);
@@ -747,18 +838,20 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         int row;
         TrackMouseEvent(&track);
+        if (g_scroll != g_target)
+            return 0; /* a new highlight would redraw the page in mid-scroll */
         Arrange();
         row = RowAt(pt);
         if (row != g_hot)
         {
             g_hot = row;
-            InvalidateRect(hwnd, NULL, FALSE);
+            Redraw();
         }
         return 0;
     }
     case WM_MOUSELEAVE:
         g_hot = -1;
-        InvalidateRect(hwnd, NULL, FALSE);
+        Redraw();
         return 0;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
@@ -768,7 +861,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_KILLFOCUS:
         g_recording = -1;
-        InvalidateRect(hwnd, NULL, FALSE);
+        Redraw();
         return 0;
     case WM_LBUTTONDBLCLK:
     case WM_LBUTTONDOWN:
@@ -808,9 +901,10 @@ void Settings_Show(int x, int y, int width, int height)
     for (i = 2; i < ROWS; i++)
         g_knob[i] = (float)*Flag(i); /* no sliding when the page appears */
     g_target = g_scroll;
+    DropCache();
     MoveWindow(g_view, x, y, width, height, TRUE);
     SetWindowPos(g_view, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(g_view, NULL, FALSE);
+    Redraw();
 }
 
 void Settings_ToggleWrap(void)
@@ -818,7 +912,7 @@ void Settings_ToggleWrap(void)
     g_prefs.wordWrap = !g_prefs.wordWrap;
     g_knob[6] = (float)g_prefs.wordWrap;
     Save();
-    InvalidateRect(g_view, NULL, FALSE);
+    Redraw();
 }
 
 void Settings_Hide(void)

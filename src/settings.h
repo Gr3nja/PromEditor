@@ -10,7 +10,10 @@ typedef struct
     int theme; /* THEME_* */
     int minimap; /* kept by the session, shown here too */
     int wordWrap;
+    int engine; /* ENGINE_*: the browser tab's first page and search */
 } Prefs;
+
+enum { ENGINE_GOOGLE, ENGINE_BING, ENGINE_DUCKDUCKGO, ENGINE_YAHOO_JAPAN, ENGINES };
 
 Prefs *Settings_Get(void);
 void Settings_Load(void); /* call before the editors are set up */

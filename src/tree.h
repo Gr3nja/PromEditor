@@ -5,6 +5,15 @@
 #define WM_APP_OPENFILE (WM_APP + 1)
 
 HWND Tree_Create(HWND parent, HINSTANCE inst);
+/* two explorers, 0 above and 1 below. The functions here work on the current one,
+   which is the active one unless Tree_Use() says otherwise */
+int Tree_Use(int pane); /* returns the one that was current */
+int Tree_Active(void);
+void Tree_SetActive(int pane);
+HWND Tree_Window(void);
+int Tree_Owns(HWND hwnd);
+/* sent to the main window: the other explorer was clicked */
+#define WM_APP_TREEACTIVE (WM_APP + 66)
 int Tree_OpenFolder(HWND parent);
 int Tree_OpenPath(const wchar_t *folder); /* 0 if it is not there */
 const wchar_t *Tree_Folder(void);         /* "" if no folder is open */
@@ -19,6 +28,8 @@ void Tree_ShowMenu(HWND parent, LPARAM item);
 #define WM_APP_CLOSEFOLDER (WM_APP + 64)
 /* sent to the main window: the "open folder" button of the empty tree */
 #define WM_APP_OPENFOLDER (WM_APP + 65)
+/* sent to the main window: run in a browser tab. lParam = path (receiver must free) */
+#define WM_APP_TREEBROWSE (WM_APP + 67)
 void Tree_NameDone(HWND parent);
 int Tree_Editing(const MSG *msg); /* 1 = a key for the name box: no shortcuts */
 

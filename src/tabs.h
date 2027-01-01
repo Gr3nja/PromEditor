@@ -22,6 +22,7 @@ typedef struct
 
 #define PAGE_WELCOME 1
 #define PAGE_SETTINGS 2
+#define PAGE_BROWSER 3
 
 #define UNSYNCED_GONE 1 /* the file was deleted */
 #define UNSYNCED_KEPT 2 /* the file changed and the editor's text was kept */
@@ -33,6 +34,7 @@ typedef struct
     int groups; /* split sides that show the tab: 1 left, 2 right */
     wchar_t path[MAX_PATH];
     int page;       /* PAGE_*: not a file, its document stays empty */
+    int web;        /* PAGE_BROWSER: the id for Browser_* */
     int bom, modified; /* bom: the encoding, 0 UTF-8, 1 with BOM, 2 Shift_JIS */
     sptr_t anchor, caret, top, xoffset;
     unsigned rev; /* counts edits */

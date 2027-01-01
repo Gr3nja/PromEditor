@@ -56,6 +56,9 @@ void Session_Save(const Session *s)
     PutInt(tmp, L"window", L"bottom", s->window.bottom);
     PutInt(tmp, L"window", L"maximized", s->maximized);
     Put(tmp, L"tree", L"folder", s->folder);
+    Put(tmp, L"tree", L"folder2", s->folder2);
+    PutInt(tmp, L"tree", L"split", s->splitTree);
+    PutInt(tmp, L"tree", L"ratio", s->treeRatio);
     PutInt(tmp, L"tree", L"width", s->treeWidth);
     PutInt(tmp, L"tree", L"show", s->showTree);
     PutInt(tmp, L"view", L"minimap", s->showMinimap);
@@ -70,6 +73,11 @@ void Session_Save(const Session *s)
         PutInt(tmp, L"tabs", key, s->files[i].caret);
         swprintf_s(key, ARRAYSIZE(key), L"top%d", i);
         PutInt(tmp, L"tabs", key, s->files[i].top);
+        if (s->files[i].url[0])
+        {
+            swprintf_s(key, ARRAYSIZE(key), L"url%d", i);
+            Put(tmp, L"tabs", key, s->files[i].url);
+        }
     }
     WritePrivateProfileStringW(NULL, NULL, NULL, tmp); /* flush */
     if (!MoveFileExW(tmp, file, MOVEFILE_REPLACE_EXISTING))
@@ -91,6 +99,9 @@ int Session_Load(Session *s)
     s->maximized = Int(file, L"window", L"maximized", 0);
     s->hasWindow = s->window.right > s->window.left && s->window.bottom > s->window.top;
     GetPrivateProfileStringW(L"tree", L"folder", L"", s->folder, MAX_PATH, file);
+    GetPrivateProfileStringW(L"tree", L"folder2", L"", s->folder2, MAX_PATH, file);
+    s->splitTree = Int(file, L"tree", L"split", 0);
+    s->treeRatio = Int(file, L"tree", L"ratio", 500);
     s->treeWidth = Int(file, L"tree", L"width", 220);
     s->showTree = Int(file, L"tree", L"show", 1);
     s->showMinimap = Int(file, L"view", L"minimap", 1);
@@ -107,6 +118,8 @@ int Session_Load(Session *s)
         s->files[i].caret = Int(file, L"tabs", key, 0);
         swprintf_s(key, ARRAYSIZE(key), L"top%d", i);
         s->files[i].top = Int(file, L"tabs", key, 0);
+        swprintf_s(key, ARRAYSIZE(key), L"url%d", i);
+        GetPrivateProfileStringW(L"tabs", key, L"", s->files[i].url, BROWSER_URL_MAX, file);
     }
     return 1;
 }

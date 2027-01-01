@@ -21,11 +21,36 @@ typedef struct
     int isDir;
     wchar_t path[MAX_PATH];
 } Node;
-static HWND g_tree, g_head, g_tip;
-static wchar_t g_folder[MAX_PATH]; /* the open folder; it has no item of its own */
-static int g_closed, g_hotButton = -1;
-static int g_near;    /* the mouse is over the tree or its header: show the buttons */
-static int g_hotOpen; /* the mouse is on the "open folder" button */
+/* everything one explorer needs; with the panel split there are two */
+typedef struct
+{
+    HWND tree, head, tip;
+    wchar_t folder[MAX_PATH]; /* the open folder; it has no item of its own */
+    int closed, hotButton;
+    int hover;      /* the mouse is over the tree or its header: show the buttons */
+    int hotOpen;    /* the mouse is on the "open folder" button */
+    HTREEITEM edit; /* the item whose name is being typed */
+    int isNew;      /* it was just created by the menu */
+    int cancel;
+    wchar_t typed[MAX_PATH];
+} Pane;
+static Pane g_panes[2] = {{.hotButton = -1}, {.hotButton = -1}};
+static Pane *g_p = g_panes; /* the one the code works on right now */
+static int g_active;        /* the one the person used last */
+
+/* the names used below, for the current pane */
+#define g_tree (g_p->tree)
+#define g_head (g_p->head)
+#define g_tip (g_p->tip)
+#define g_folder (g_p->folder)
+#define g_closed (g_p->closed)
+#define g_hotButton (g_p->hotButton)
+#define g_near (g_p->hover)
+#define g_hotOpen (g_p->hotOpen)
+#define g_edit (g_p->edit)
+#define g_isNew (g_p->isNew)
+#define g_cancel (g_p->cancel)
+#define g_typed (g_p->typed)
 
 enum
 {
@@ -37,10 +62,46 @@ enum
     BTN_FOLD = BTN_COUNT /* the arrow and the folder name */
 };
 #define BTN_W 24
-static HTREEITEM g_edit; /* the item whose name is being typed */
-static int g_isNew;      /* it was just created by the menu */
-static int g_cancel;
-static wchar_t g_typed[MAX_PATH];
+
+int Tree_Use(int pane)
+{
+    int before = (int)(g_p - g_panes);
+    g_p = &g_panes[pane];
+    return before;
+}
+
+int Tree_Active(void)
+{
+    return g_active;
+}
+
+void Tree_SetActive(int pane)
+{
+    g_active = pane;
+    g_p = &g_panes[pane];
+}
+
+HWND Tree_Window(void)
+{
+    return g_tree;
+}
+
+static int PaneOf(HWND hwnd)
+{
+    return hwnd == g_panes[1].tree || hwnd == g_panes[1].head;
+}
+
+/* a click makes this pane the one that commands, Git and search work with */
+static void Activate(HWND parent, int pane)
+{
+    int i;
+    if (pane == g_active)
+        return;
+    Tree_SetActive(pane);
+    for (i = 0; i < 2; i++)
+        InvalidateRect(g_panes[i].head, NULL, FALSE);
+    SendMessageW(parent, WM_APP_TREEACTIVE, 0, 0);
+}
 
 /* a little smaller than the rest of the interface */
 static HFONT TreeFont(void)
@@ -175,7 +236,7 @@ static void HotOpen(int hot)
 }
 
 /* the empty view, and the dark name box */
-static LRESULT CALLBACK TreeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data)
+static LRESULT CALLBACK TreeBody(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data)
 {
     (void)id;
     (void)data;
@@ -216,16 +277,39 @@ static LRESULT CALLBACK TreeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
+static LRESULT CALLBACK TreeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data)
+{
+    int before;
+    LRESULT result;
+    if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN)
+        Activate(GetParent(hwnd), PaneOf(hwnd));
+    before = Tree_Use(PaneOf(hwnd));
+    result = TreeBody(hwnd, msg, wp, lp, id, data);
+    Tree_Use(before);
+    return result;
+}
+
 static void CreateHeader(HWND parent, HINSTANCE inst);
 
-void Tree_Retheme(void)
+static void Retheme(void)
 {
     SetWindowTheme(g_tree, Theme_Dark(0) ? L"DarkMode_Explorer" : L"Explorer", NULL);
     TreeView_SetBkColor(g_tree, RGB(24, 26, 31));
     TreeView_SetTextColor(g_tree, RGB(204, 204, 204));
 }
 
-HWND Tree_Create(HWND parent, HINSTANCE inst)
+void Tree_Retheme(void)
+{
+    int i, before = Tree_Use(0);
+    for (i = 0; i < 2; i++)
+    {
+        Tree_Use(i);
+        Retheme();
+    }
+    Tree_Use(before);
+}
+
+static HWND CreatePane(HWND parent, HINSTANCE inst)
 {
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_TREEVIEW_CLASSES};
     InitCommonControlsEx(&icc);
@@ -234,12 +318,21 @@ HWND Tree_Create(HWND parent, HINSTANCE inst)
         return NULL;
     SetWindowSubclass(g_tree, TreeProc, 1, 0);
     CreateHeader(parent, inst);
-    Tree_Retheme();
+    Retheme();
     SendMessageW(g_tree, WM_SETFONT, (WPARAM)TreeFont(), TRUE);
     TreeView_SetItemHeight(g_tree, 22);
     TreeView_SetIndent(g_tree, 16);
     TreeView_SetExtendedStyle(g_tree, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
     return g_tree;
+}
+
+HWND Tree_Create(HWND parent, HINSTANCE inst)
+{
+    Tree_Use(1);
+    if (!CreatePane(parent, inst))
+        return NULL;
+    Tree_Use(0);
+    return CreatePane(parent, inst);
 }
 
 int Tree_OpenPath(const wchar_t *folder)
@@ -716,7 +809,7 @@ static void PaintHeader(HWND hwnd)
     EndPaint(hwnd, &ps);
 }
 
-static LRESULT CALLBACK HeadProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+static LRESULT CALLBACK HeadBody(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
     {
@@ -758,6 +851,18 @@ static LRESULT CALLBACK HeadProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK HeadProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    int before;
+    LRESULT result;
+    if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN)
+        Activate(GetParent(hwnd), PaneOf(hwnd));
+    before = Tree_Use(PaneOf(hwnd));
+    result = HeadBody(hwnd, msg, wp, lp);
+    Tree_Use(before);
+    return result;
 }
 
 static void CreateHeader(HWND parent, HINSTANCE inst)
@@ -887,6 +992,7 @@ void Tree_ShowMenu(HWND parent, LPARAM lp)
     enum
     {
         M_OPEN = 1,
+        M_BROWSE,
         M_NEWFILE,
         M_NEWDIR,
         M_REVEAL,
@@ -912,7 +1018,12 @@ void Tree_ShowMenu(HWND parent, LPARAM lp)
         AppendMenuW(menu, MF_STRING, M_NEWDIR, L"新しいフォルダー...");
     }
     else
+    {
+        const wchar_t *ext = wcsrchr(node->path, L'.');
         AppendMenuW(menu, MF_STRING, M_OPEN, L"開く");
+        if (ext && (!_wcsicmp(ext, L".html") || !_wcsicmp(ext, L".htm")))
+            AppendMenuW(menu, MF_STRING, M_BROWSE, L"ブラウザタブで実行");
+    }
     AppendMenuW(menu, MF_STRING, M_REVEAL, L"エクスプローラーで表示");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, M_COPY, L"パスのコピー");
@@ -941,6 +1052,13 @@ void Tree_ShowMenu(HWND parent, LPARAM lp)
     case M_OPEN:
         RequestOpen(parent, item);
         break;
+    case M_BROWSE:
+    {
+        wchar_t *path = _wcsdup(node->path);
+        if (path && !PostMessageW(parent, WM_APP_TREEBROWSE, 0, (LPARAM)path))
+            free(path);
+        break;
+    }
     case M_NEWFILE:
     case M_NEWDIR:
         Create(parent, item, id == M_NEWDIR);
@@ -1039,7 +1157,11 @@ void Tree_NameDone(HWND parent)
 
 int Tree_Editing(const MSG *msg)
 {
-    return g_tree && msg->hwnd && msg->hwnd == TreeView_GetEditControl(g_tree);
+    int i;
+    for (i = 0; i < 2; i++)
+        if (g_panes[i].tree && msg->hwnd && msg->hwnd == TreeView_GetEditControl(g_panes[i].tree))
+            return 1;
+    return 0;
 }
 
 /* Supply the item text, cut with "..." to fit the visible width */
@@ -1153,7 +1275,7 @@ static void DrawGitMark(const NMCUSTOMDRAW *cd)
     RestoreDC(cd->hdc, saved);
 }
 
-LRESULT Tree_Notify(HWND parent, NMHDR *hdr)
+static LRESULT Notify(HWND parent, NMHDR *hdr)
 {
     NMTREEVIEWW *tv = (NMTREEVIEWW *)hdr;
 
@@ -1246,7 +1368,20 @@ LRESULT Tree_Notify(HWND parent, NMHDR *hdr)
         if (text)
             wcsncpy_s(g_typed, MAX_PATH, text, _TRUNCATE);
         /* work on the item after the tree is done with it; keep the text callback */
-        PostMessageW(parent, WM_APP_TREENAME, 0, 0);
+        PostMessageW(parent, WM_APP_TREENAME, (WPARAM)(g_p - g_panes), 0);
     }
     return 0;
+}
+
+int Tree_Owns(HWND hwnd)
+{
+    return hwnd && (hwnd == g_panes[0].tree || hwnd == g_panes[1].tree);
+}
+
+LRESULT Tree_Notify(HWND parent, NMHDR *hdr)
+{
+    int before = Tree_Use(PaneOf(hdr->hwndFrom));
+    LRESULT result = Notify(parent, hdr);
+    Tree_Use(before);
+    return result;
 }

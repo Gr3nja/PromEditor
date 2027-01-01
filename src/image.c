@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <wchar.h>
 #include "image.h"
+#include "tabs.h" /* TABS_MAX */
 #include "ui.h"
 #define THEME_AREA 1
 #include "theme.h"
@@ -24,11 +25,41 @@ static double g_panX, g_panY; /* offset from the center */
 static POINT g_grab;
 static int g_drag;
 
+/* files that are not text: their tab shows a message in this view instead */
+static wchar_t g_unreadable[TABS_MAX + 1][MAX_PATH];
+static int g_nextUnreadable, g_message;
+
+int Image_IsUnreadable(const wchar_t *path)
+{
+    int i;
+    for (i = 0; path[0] && i < ARRAYSIZE(g_unreadable); i++)
+        if (!_wcsicmp(g_unreadable[i], path))
+            return 1;
+    return 0;
+}
+
+void Image_SetUnreadable(const wchar_t *path, int on)
+{
+    int i;
+    for (i = 0; i < ARRAYSIZE(g_unreadable); i++)
+        if (!_wcsicmp(g_unreadable[i], path))
+            g_unreadable[i][0] = 0;
+    if (!on)
+        return;
+    for (i = 0; i < ARRAYSIZE(g_unreadable) && g_unreadable[i][0]; i++)
+        ;
+    if (i == ARRAYSIZE(g_unreadable)) /* full: the oldest slot goes */
+        i = g_nextUnreadable = (g_nextUnreadable + 1) % ARRAYSIZE(g_unreadable);
+    wcsncpy_s(g_unreadable[i], MAX_PATH, path, _TRUNCATE);
+}
+
 int Image_IsImage(const wchar_t *path)
 {
     static const wchar_t *TYPES[] = {L".png", L".jpg", L".jpeg", L".gif", L".bmp", L".ico", L".tif", L".tiff", L".webp"};
     const wchar_t *ext = wcsrchr(path, L'.');
     int i;
+    if (Image_IsUnreadable(path))
+        return 1; /* view only, like an image */
     for (i = 0; ext && i < ARRAYSIZE(TYPES); i++)
         if (!_wcsicmp(ext, TYPES[i]))
             return 1;
@@ -56,6 +87,9 @@ int Image_Load(const wchar_t *path)
     Unload();
     g_zoom = g_panX = g_panY = 0;
     InvalidateRect(g_view, NULL, FALSE);
+    g_message = Image_IsUnreadable(path);
+    if (g_message)
+        return 1;
     if (!g_factory &&
         FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
                                 &IID_IWICImagingFactory, (void **)&g_factory)))
@@ -203,7 +237,7 @@ static void Paint(HWND hwnd)
         old = SelectObject(dc, Ui_Font());
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(170, 175, 186));
-        DrawTextW(dc, L"画像を表示できません", -1, &all, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(dc, g_message ? L"文字コードを判別できません(バイナリなど)。" : L"画像を表示できません", -1, &all, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(dc, old);
     }
     BitBlt(screen, 0, 0, all.right, all.bottom, dc, 0, 0, SRCCOPY);
@@ -309,5 +343,5 @@ void Image_Info(wchar_t *text, int count)
     if (g_source)
         swprintf_s(text, count, L"%d × %d      %d%%      画像", g_width, g_height, (int)(Scale() * 100 + 0.5));
     else
-        wcscpy_s(text, count, L"画像");
+        wcscpy_s(text, count, g_message ? L"" : L"画像");
 }

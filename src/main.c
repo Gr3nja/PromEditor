@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <shlwapi.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -38,6 +39,7 @@
 #include "welcome.h"
 #include "settings.h"
 #include "palette.h"
+#include "browser.h"
 #include <uxtheme.h>
 #include <dwmapi.h>
 #include "theme.h"
@@ -54,6 +56,7 @@ static void Layout(void);
 static void SyncOther(void);
 static void Unsplit(void);
 static const wchar_t *g_lang;
+static int g_ready, g_quitting; /* startup is over; the window is about to close */
 
 static sptr_t Sci(UINT msg, uptr_t w, sptr_t l)
 {
@@ -203,11 +206,13 @@ enum
     ID_QUICKOPEN,
     ID_SEARCH,
     ID_COMMENT,
-    ID_WRAP,                       /* new ids go last: settings.ini keeps shortcuts by number */
+    ID_WRAP, /* new ids go last: settings.ini keeps shortcuts by number */
+    ID_BROWSER,
     ID_SAVE_ENC,                   /* one for each ENC_ */
     ID_OPEN_ENC = ID_SAVE_ENC + 6, /* the same, to read the file again */
     ID_EOL_CRLF = ID_OPEN_ENC + 6,
-    ID_EOL_LF
+    ID_EOL_LF,
+    ID_TREESPLIT
 };
 
 #define SPLIT 6      /* between the explorer and the editor; drag to resize */
@@ -234,9 +239,11 @@ enum
 static const WORD g_keyIds[] = {ID_NEW, ID_OPEN, ID_SAVE, ID_SAVEAS, ID_CLOSETAB, ID_FIND, ID_REPLACE,
                                 ID_FINDNEXT, ID_FINDPREV, ID_GOTO, ID_TOGGLE, ID_GITPANEL, ID_SPLITEDIT,
                                 ID_PREVIEW, ID_TERMINAL, ID_NEWTERM, ID_RUN, ID_STOP,
-                                ID_QUICKOPEN, ID_SEARCH, ID_COMMENT, ID_WRAP};
+                                ID_QUICKOPEN, ID_SEARCH, ID_COMMENT, ID_WRAP, ID_BROWSER};
 
 static HWND g_tree;
+static int g_splitTree;                      /* two explorers, one above the other */
+static int g_treeRatio = 500, g_dragTreeGap; /* height of the upper one, per thousand */
 #define PREVIEW_MIN 220
 static int g_showPreview;  /* chosen in the menu */
 static int g_previewShown; /* and the current file is Markdown */
@@ -497,8 +504,10 @@ static void UpdateTitle(void)
 {
     wchar_t title[MAX_PATH + 32];
     wchar_t dir[MAX_PATH];
-    const wchar_t *name = Tabs_Page() == PAGE_WELCOME ? L"ようこそ" : Tabs_Page() ? L"設定"
-                                                                                  : L"無題",
+    const wchar_t *name = Tabs_Page() == PAGE_WELCOME   ? L"ようこそ"
+                          : Tabs_Page() == PAGE_BROWSER ? Browser_Title(Tabs_Get(Tabs_Current())->web)
+                          : Tabs_Page()                 ? L"設定"
+                                                        : L"無題",
                   *folder = L"";
     wchar_t *slash;
 
@@ -511,8 +520,8 @@ static void UpdateTitle(void)
         slash = wcsrchr(dir, L'\\');
         folder = slash ? slash + 1 : dir;
     }
-    swprintf_s(title, ARRAYSIZE(title), L"%s%s%s%s", Dirty() ? L"*" : L"",
-               name, folder[0] ? L" - " : L"", folder);
+    _snwprintf_s(title, ARRAYSIZE(title), _TRUNCATE, L"%s%s%s%s", Dirty() ? L"*" : L"",
+                 name, folder[0] ? L" - " : L"", folder);
     SetWindowTextW(g_main, title);
     Tabs_Update(g_path, g_enc, Dirty() != 0);
     Minimap_Update(); /* the colors may have changed */
@@ -569,6 +578,7 @@ static int LoadDocument(const wchar_t *path)
     int enc, inexact;
     FileStamp stamp;
 
+    Image_SetUnreadable(path, 0); /* try again: the file may have changed */
     if (Image_IsImage(path))
         return LoadImageTab(path);
 
@@ -600,8 +610,8 @@ static int LoadDocument(const wchar_t *path)
     if (!Decode(data, read, -1, &text, &len, &enc, &inexact))
     {
         free(data);
-        Error(L"文字コードを判別できません(バイナリなど)。");
-        return 0;
+        Image_SetUnreadable(path, 1); /* the tab itself says so */
+        return LoadImageTab(path);
     }
     free(data);
 
@@ -944,6 +954,12 @@ static int TabOfDoc(sptr_t doc)
     return -1;
 }
 
+static int WebOfDoc(sptr_t doc)
+{
+    int i = TabOfDoc(doc);
+    return i < 0 ? 0 : Tabs_Get(i)->web;
+}
+
 static void Unsplit(void)
 {
     g_split = g_side = 0;
@@ -954,6 +970,10 @@ static void Unsplit(void)
 }
 
 /* the other view keeps its own document and needs the colors for it */
+static int g_otherWeb; /* the browser page that Layout put on the other side */
+
+static int WebOfDoc(sptr_t doc); /* 0 if it is not a browser tab */
+
 static void SyncOther(void)
 {
     int i, bit;
@@ -974,6 +994,8 @@ static void SyncOther(void)
     }
     Lang_Apply(g_other, g_create, Tabs_Get(i)->path);
     Tabs_SetSplit(1, g_side, Tabs_Get(i)->doc);
+    if (Tabs_Get(i)->web != g_otherWeb)
+        Layout(); /* a page came to the other side or left it */
 }
 
 static int WantsPreview(void)
@@ -1017,8 +1039,10 @@ static void SwitchTab(int index)
     t = Tabs_Get(Tabs_Current());
     wcscpy_s(g_path, MAX_PATH, t->path);
     g_enc = t->bom;
-    if (t->page && g_split)
-        Unsplit(); /* pages take the whole width */
+    if (t->page && t->page != PAGE_BROWSER && g_split)
+        Unsplit(); /* these pages take the whole width */
+    if (t->page == PAGE_BROWSER && g_split)
+        Tabs_Leave(Tabs_Current(), !g_side); /* a web page is on one side only */
     /* these belong to the document, so set them again */
     Sci(SCI_SETCODEPAGE, SC_CP_UTF8, 0);
     AutoEdit_Init(g_edit);
@@ -1029,6 +1053,16 @@ static void SwitchTab(int index)
     if (Image_IsImage(g_path))
         Image_Load(g_path); /* the view shows a message if this fails */
     Layout();
+    if (t->page == PAGE_BROWSER)
+    {
+        Sci(SCI_SETREADONLY, 1, 0); /* the hidden editor must not take typing */
+        /* a selected tab loads; one merely restored at startup waits */
+        if (g_ready && !g_quitting)
+        {
+            Browser_Load(t->web);
+            Browser_Focus(t->web);
+        }
+    }
     MarkCaretLine(GetFocus() == g_edit);
     HighlightBrace();
     SyncOther();
@@ -1068,6 +1102,51 @@ static void OpenSettings(void)
     Tabs_Edit(i)->page = PAGE_SETTINGS;
     SwitchTab(i);
     Sci(SCI_SETREADONLY, 1, 0);
+}
+
+/* a new browser tab at the end; does not switch. Returns its index, or -1 */
+static int AddBrowserTab(const wchar_t *url)
+{
+    int web = Browser_New(url), i = web ? Tabs_Add() : -1;
+    if (i < 0)
+    {
+        Browser_Close(web);
+        return -1;
+    }
+    Tabs_Edit(i)->page = PAGE_BROWSER;
+    Tabs_Edit(i)->web = web;
+    return i;
+}
+
+static void OpenBrowserTab(const wchar_t *url)
+{
+    int i;
+    CloseDiff();
+    i = AddBrowserTab(url);
+    if (i < 0)
+        Error(L"これ以上タブを開けません。");
+    else
+        SwitchTab(i);
+}
+
+/* a key pressed inside a web page: run it if it is one of the editor's own */
+static int BrowserKey(UINT vk, int mods)
+{
+    static const WORD ours[] = {ID_NEW, ID_OPEN, ID_QUICKOPEN, ID_SEARCH, ID_CLOSETAB, ID_NEXTTAB, ID_PREVTAB,
+                                ID_TOGGLE, ID_GITPANEL, ID_TERMINAL, ID_NEWTERM, ID_SPLITTERM, ID_BROWSER,
+                                ID_SPLITEDIT, ID_MENU_FILE, ID_MENU_VIEW};
+    ACCEL keys[64];
+    int i, k, n = CopyAcceleratorTableW(g_accel, keys, ARRAYSIZE(keys));
+    for (i = 0; i < n; i++)
+        if (keys[i].key == vk && (keys[i].fVirt & (FCONTROL | FSHIFT | FALT)) == mods)
+            for (k = 0; k < ARRAYSIZE(ours); k++)
+                if (keys[i].cmd == ours[k])
+                {
+                    /* later: a tab must not close inside its own callback */
+                    PostMessageW(g_main, WM_COMMAND, keys[i].cmd, 0);
+                    return 1;
+                }
+    return 0;
 }
 
 /* at startup the welcome page is only for when there is nothing else */
@@ -1262,6 +1341,32 @@ static float Cover(float v)
 }
 
 /* a rounded box with a 1px border; GDI's RoundRect has jagged corners */
+/* the upper end of the gap between the two explorers; it is SPLIT high */
+static int TreeGapTop(void)
+{
+    const int least = TREE_HEAD_H + 2 * TREE_INSET + 44;
+    RECT c;
+    int top = CAPTION + PAD_TOP, room, upper;
+
+    GetClientRect(g_main, &c);
+    room = c.bottom - STATUS - PAD_Y - top - SPLIT;
+    upper = room * g_treeRatio / 1000;
+    if (upper > room - least - ACCOUNT_H)
+        upper = room - least - ACCOUNT_H;
+    if (upper < least)
+        upper = least;
+    return top + upper;
+}
+
+static int OnTreeGap(int x, int y)
+{
+    int gap;
+    if (!g_showTree || !g_splitTree || x < TREE_PAD || x >= TREE_PAD + g_treeWidth)
+        return 0;
+    gap = TreeGapTop();
+    return y >= gap && y < gap + SPLIT;
+}
+
 static void PaintPanel(HDC dc, RECT r, COLORREF top, COLORREF bottom)
 {
     const COLORREF back = RGB(16, 18, 22);
@@ -1393,7 +1498,23 @@ static void DrawStatus(HWND hwnd)
     if (g_showTree)
     {
         RECT panel = {TREE_PAD, CAPTION + PAD_TOP, TREE_PAD + g_treeWidth, above.bottom - PAD_Y};
+        if (g_splitTree) /* two rounded panels with a gap between */
+        {
+            RECT upper = panel;
+            upper.bottom = TreeGapTop();
+            panel.top = upper.bottom + SPLIT;
+            PaintPanel(screen, upper, RGB(24, 26, 31), RGB(24, 26, 31));
+        }
         PaintPanel(screen, panel, RGB(24, 26, 31), RGB(24, 26, 31));
+        if (g_splitTree) /* a line down the left side of the active one */
+        {
+            int low = Tree_Active();
+            RECT bar = {TREE_PAD + 1, low ? panel.top : CAPTION + PAD_TOP,
+                        TREE_PAD + 3, low ? panel.bottom : TreeGapTop()};
+            InflateRect(&bar, 0, -PANEL_R); /* clear of the round corners */
+            SetDCBrushColor(screen, RGB(0x82, 0xaf, 0x3c));
+            FillRect(screen, &bar, (HBRUSH)GetStockObject(DC_BRUSH));
+        }
     }
     if (g_showGit)
     {
@@ -1475,6 +1596,7 @@ static void LayoutDiff(int left, int top, int right, int bottom)
     Image_Hide();
     Welcome_Hide();
     Settings_Hide();
+    Browser_HideOthers(0, 0);
     DiffView_Move(left, top, right - left, bottom - top);
     Caption_SetPanels(g_showTree, g_showTerm, g_showGit);
     RedrawWindow(g_main, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -1494,23 +1616,38 @@ static void Layout(void)
             g_treeWidth = max;
         if (g_treeWidth < TREE_MIN)
             g_treeWidth = TREE_MIN;
-        {
-            int x = TREE_PAD + TREE_INSET, w = g_treeWidth - 2 * TREE_INSET;
-            int y = CAPTION + PAD_TOP + TREE_INSET + TREE_HEAD_H;
-            int h = r.bottom - PAD_Y - TREE_INSET - y - ACCOUNT_H;
-            Account_Move(1, x, y + h, w);
-            /* the scroll bar is pushed out of the visible region */
-            MoveWindow(g_tree, x, y, w + GetSystemMetrics(SM_CXVSCROLL), h, TRUE);
-            SetWindowRgn(g_tree, CreateRectRgn(0, 0, w, h), FALSE);
-        }
-        InvalidateRect(g_tree, NULL, FALSE);
     }
     else
         Account_Move(0, 0, 0, 0);
     EnableMenuItem(g_menu, ID_CLOSEFOLDER, g_hasFolder ? MF_ENABLED : MF_GRAYED);
-    Tree_MoveHeader(g_showTree, TREE_PAD + TREE_INSET, CAPTION + PAD_TOP + TREE_INSET,
-                    g_treeWidth - 2 * TREE_INSET);
-    ShowWindow(g_tree, g_showTree && !Tree_Closed() ? SW_SHOW : SW_HIDE);
+    {
+        int x = TREE_PAD + TREE_INSET, w = g_treeWidth - 2 * TREE_INSET, i;
+        int top = CAPTION + PAD_TOP + TREE_INSET;
+        int all = r.bottom - PAD_Y - TREE_INSET - top - ACCOUNT_H;
+        int active = Tree_Use(0);
+
+        if (g_showTree)
+            Account_Move(1, x, top + all, w);
+        for (i = 0; i < 2; i++)
+        {
+            int show = g_showTree && (i == 0 || g_splitTree);
+            int y = !i || !g_splitTree ? top : TreeGapTop() + SPLIT + TREE_INSET;
+            int end = !i && g_splitTree ? TreeGapTop() - TREE_INSET : top + all; /* the account box is below */
+            int h = end - y - TREE_HEAD_H;
+            h = h < 0 ? 0 : h;
+            Tree_Use(i);
+            if (show)
+            {
+                /* the scroll bar is pushed out of the visible region */
+                MoveWindow(Tree_Window(), x, y + TREE_HEAD_H, w + GetSystemMetrics(SM_CXVSCROLL), h, TRUE);
+                SetWindowRgn(Tree_Window(), CreateRectRgn(0, 0, w, h), FALSE);
+                InvalidateRect(Tree_Window(), NULL, FALSE);
+            }
+            Tree_MoveHeader(show, x, y, w);
+            ShowWindow(Tree_Window(), show && !Tree_Closed() ? SW_SHOW : SW_HIDE);
+        }
+        Tree_Use(active);
+    }
     if (g_showGit)
         MoveWindow(g_gitPanel, GitLeft() + TREE_INSET, CAPTION + PAD_TOP + TREE_INSET, GIT_W - 2 * TREE_INSET,
                    r.bottom - PAD_Y - 2 * TREE_INSET - CAPTION - PAD_TOP, TRUE);
@@ -1580,6 +1717,18 @@ static void Layout(void)
             Minimap_Hide(1);
             break;
         }
+        if (v)
+        {
+            g_otherWeb = WebOfDoc(SendMessageW(g_other, SCI_GETDOCPOINTER, 0, 0));
+            if (g_otherWeb)
+            {
+                ShowWindow(g_other, SW_HIDE);
+                Minimap_Hide(1);
+                if (!IsIconic(g_main))
+                    Browser_Show(g_otherWeb, x, top, w, r.bottom - top);
+                break;
+            }
+        }
         /* the minimap needs a text file and enough room */
         if (g_showMap && (v || (!Image_IsImage(g_path) && !Tabs_Page())) && w >= (g_split ? 300 : 400))
         {
@@ -1596,6 +1745,13 @@ static void Layout(void)
     r.right = left + colW[g_side];
     if (Tabs_Page() != PAGE_SETTINGS)
         Settings_Hide();
+    if (!g_split)
+        g_otherWeb = 0;
+    /* also when minimized, so that the pages are suspended */
+    if (IsIconic(g_main))
+        Browser_HideOthers(0, 0);
+    else
+        Browser_HideOthers(Tabs_Page() == PAGE_BROWSER ? Tabs_Get(Tabs_Current())->web : 0, g_otherWeb);
     if (Tabs_Page())
     {
         if (Tabs_Page() == PAGE_SETTINGS)
@@ -1603,6 +1759,12 @@ static void Layout(void)
             Settings_Get()->minimap = g_showMap;
             Settings_Show(left, top, r.right - left, r.bottom - top);
             Welcome_Hide();
+        }
+        else if (Tabs_Page() == PAGE_BROWSER)
+        {
+            Welcome_Hide();
+            if (!IsIconic(g_main))
+                Browser_Show(Tabs_Get(Tabs_Current())->web, left, top, r.right - left, r.bottom - top);
         }
         else
             Welcome_Show(left, top, r.right - left, r.bottom - top);
@@ -1752,9 +1914,29 @@ static void SwapSides(void)
     Scroll(g_other, mine);
 }
 
+static int AddBrowserTab(const wchar_t *url);
+
 static void ToggleSplit(void)
 {
     View v;
+    if (!g_split && Tabs_Page() == PAGE_BROWSER)
+    {
+        /* the right side gets a second tab with the same address */
+        int i = AddBrowserTab(Browser_Url(Tabs_Get(Tabs_Current())->web));
+        if (i < 0)
+            return;
+        DropWelcome();
+        g_split = 1;
+        g_side = 0; /* the current tab stays on the left for now */
+        Tabs_Merge();
+        i = TabOfDoc(Tabs_Get(Tabs_Count() - 1)->doc);
+        Tabs_Leave(i, 0);
+        Tabs_Join(i, 1);
+        SendMessageW(g_other, SCI_SETDOCPOINTER, 0, Tabs_Get(i)->doc);
+        SyncOther();
+        SwapSides(); /* work in the new one */
+        return;
+    }
     if (!g_split && (Tabs_Page() || Image_IsImage(g_path)))
         return;
     v = GetView(g_edit);
@@ -1920,7 +2102,7 @@ static void Command(int id)
 
     /* most commands act on the editor, so bring it back first */
     if (DiffView_Path()[0] && id != ID_MENU_FILE && id != ID_MENU_VIEW && id != ID_TOGGLE &&
-        id != ID_GITPANEL && id != ID_MINIMAP && id != ID_TERMINAL && id != ID_NEWTERM && id != ID_SPLITTERM)
+        id != ID_GITPANEL && id != ID_TREESPLIT && id != ID_MINIMAP && id != ID_TERMINAL && id != ID_NEWTERM && id != ID_SPLITTERM)
     {
         CloseDiff();
         if (id == ID_CLOSETAB) /* that closed "the tab" in front */
@@ -2003,6 +2185,10 @@ static void Command(int id)
     case ID_FINDPREV:
         Find_Next(id == ID_FINDPREV);
         break;
+    case ID_BROWSER:
+        SetFocus(g_edit);
+        OpenBrowserTab(NULL);
+        break;
     case ID_NEW:
         NewTab();
         SetFocus(g_edit);
@@ -2027,6 +2213,18 @@ static void Command(int id)
             Layout();
             UpdateGit();
         }
+        break;
+    case ID_TREESPLIT:
+        g_splitTree = !g_splitTree;
+        CheckMenuItem(g_menu, ID_TREESPLIT, g_splitTree ? MF_CHECKED : MF_UNCHECKED);
+        if (g_splitTree)
+            g_showTree = 1;
+        else
+            Tree_SetActive(0); /* the lower folder is kept for the next split */
+        g_hasFolder = Tree_Folder()[0] != 0;
+        Layout();
+        UpdateGit();
+        InvalidateRect(g_main, NULL, FALSE);
         break;
     case ID_CLOSEFOLDER:
         if (!g_hasFolder)
@@ -2080,6 +2278,7 @@ static HMENU CreateMainMenu(void)
 {
     HMENU bar = CreateMenu(), file = CreatePopupMenu();
     AppendMenuW(file, MF_STRING, ID_NEW, L"新規(&N)\tCtrl+N");
+    AppendMenuW(file, MF_STRING, ID_BROWSER, L"新しいブラウザー タブ(&B)\tCtrl+Shift+B");
     AppendMenuW(file, MF_STRING, ID_OPEN, L"開く(&O)...\tCtrl+O");
     AppendMenuW(file, MF_STRING, ID_QUICKOPEN, L"ファイルをすぐ開く(&Q)...\tCtrl+P");
     AppendMenuW(file, MF_STRING, ID_FOLDER, L"フォルダーを開く(&F)...");
@@ -2117,6 +2316,7 @@ static HMENU CreateMainMenu(void)
     AppendMenuW(file, MF_STRING, ID_GOTO, L"行へ移動(&G)...\tCtrl+G");
     AppendMenuW(file, MF_STRING, ID_SPLITEDIT, L"エディターを分割(&E)\tCtrl+\\");
     AppendMenuW(file, MF_STRING | MF_CHECKED, ID_MINIMAP, L"ミニマップ(&M)");
+    AppendMenuW(file, MF_STRING, ID_TREESPLIT, L"エクスプローラーを上下に分割(&X)");
     AppendMenuW(file, MF_STRING | (Settings_Get()->wordWrap ? MF_CHECKED : 0), ID_WRAP, L"行の折り返し(&W)\tAlt+Z");
     AppendMenuW(file, MF_STRING, ID_PREVIEW, L"Markdown プレビュー(&V)\tCtrl+Shift+V");
     AppendMenuW(file, MF_STRING, ID_TERMINAL, L"ターミナル(&L)\tCtrl+@");
@@ -2142,8 +2342,15 @@ static void SaveSession(void)
         s->maximized = place.showCmd == SW_SHOWMAXIMIZED ||
                        (place.showCmd == SW_SHOWMINIMIZED && (place.flags & WPF_RESTORETOMAXIMIZED));
     }
-    if (g_hasFolder)
+    {
+        int active = Tree_Use(0);
         wcscpy_s(s->folder, MAX_PATH, Tree_Folder());
+        Tree_Use(1);
+        wcscpy_s(s->folder2, MAX_PATH, Tree_Folder());
+        Tree_Use(active);
+    }
+    s->splitTree = g_splitTree;
+    s->treeRatio = g_treeRatio;
     s->treeWidth = g_treeWidth;
     s->showTree = g_showTree;
     s->showMinimap = g_showMap;
@@ -2153,7 +2360,14 @@ static void SaveSession(void)
     for (i = 0; i < Tabs_Count(); i++)
     {
         const Tab *t = Tabs_Get(i);
-        if (!t->path[0])
+        if (t->page == PAGE_BROWSER)
+        {
+            const wchar_t *url = Browser_Url(t->web);
+            if (wcslen(url) >= BROWSER_URL_MAX - 1)
+                continue; /* cut off: not worth restoring */
+            wcscpy_s(s->files[s->count].url, BROWSER_URL_MAX, url);
+        }
+        else if (!t->path[0])
             continue; /* untitled tabs are not restored */
         if (i == Tabs_Current())
             s->active = s->count;
@@ -2168,11 +2382,20 @@ static void SaveSession(void)
 /* call after the window has its final size */
 static void RestoreFiles(const Session *s)
 {
-    int i, active;
+    int i, active, web = -1; /* web: the tab index, if a browser tab was active */
     for (i = 0; i < s->count; i++)
     {
         const wchar_t *path = s->files[i].path;
-        DWORD attr = GetFileAttributesW(path);
+        DWORD attr;
+        if (s->files[i].url[0])
+        {
+            /* only the URL: nothing is loaded until the tab is selected */
+            int tab = AddBrowserTab(s->files[i].url);
+            if (i == s->active)
+                web = tab;
+            continue;
+        }
+        attr = GetFileAttributesW(path);
         if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY))
             continue; /* moved or deleted */
         OpenInTab(path);
@@ -2181,7 +2404,9 @@ static void RestoreFiles(const Session *s)
         Sci(SCI_GOTOPOS, s->files[i].caret, 0);
         Sci(SCI_SETFIRSTVISIBLELINE, s->files[i].top, 0);
     }
-    if (s->active >= 0 && s->active < s->count)
+    if (web >= 0)
+        SwitchTab(web);
+    else if (s->active >= 0 && s->active < s->count)
     {
         active = Tabs_Find(s->files[s->active].path);
         if (active >= 0)
@@ -2253,7 +2478,7 @@ static void RecoverBackups(void)
 
 /* files and folders from Explorer: opened when nothing else is in the way */
 static wchar_t *g_queue[QUEUE_MAX];
-static int g_queued, g_ready, g_quitting;
+static int g_queued;
 
 /* full path with long names, so that one file never gets two tabs */
 static int FullPath(const wchar_t *path, wchar_t *out)
@@ -2609,7 +2834,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         {
             NMHDR *hdr = (NMHDR *)lp;
-            if (g_tree && hdr->hwndFrom == g_tree)
+            if (Tree_Owns(hdr->hwndFrom))
                 return Tree_Notify(hwnd, hdr);
             else if (hdr->code == SCN_SAVEPOINTLEFT || hdr->code == SCN_SAVEPOINTREACHED)
             {
@@ -2630,7 +2855,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             else if (hdr->code == SCN_CHARADDED)
                 AutoEdit_CharAdded(g_edit, ((SCNotification *)lp)->ch);
             else if ((hdr->code == SCN_FOCUSIN || hdr->code == SCN_FOCUSOUT) && hdr->hwndFrom == g_edit)
+            {
                 MarkCaretLine(hdr->code == SCN_FOCUSIN);
+                if (hdr->code == SCN_FOCUSIN && Tabs_Page() == PAGE_BROWSER)
+                    Browser_Focus(Tabs_Get(Tabs_Current())->web); /* whoever gave the hidden editor the keyboard */
+            }
             else if (hdr->code == SCN_UPDATEUI)
             {
                 RECT r;
@@ -2658,6 +2887,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             r.top = r.bottom - STATUS;
             InvalidateRect(hwnd, &r, FALSE);
             InvalidateRect(g_tree, NULL, FALSE);
+            {
+                int active = Tree_Use(!Tree_Active());
+                InvalidateRect(Tree_Window(), NULL, FALSE);
+                Tree_Use(active);
+            }
             Tabs_Redraw();
             GitPanel_Refresh();
             DiffView_Refresh();
@@ -2712,6 +2946,27 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (Settings_Get()->minimap != g_showMap)
             Command(ID_MINIMAP);
         return 0;
+    case WM_APP_BROWSER:
+        if (wp == BROWSER_KEY)
+            return BrowserKey(LOWORD(lp), HIWORD(lp));
+        if (wp == BROWSER_FOCUS)
+        {
+            if (g_split && (int)lp == g_otherWeb)
+                SwapSides();
+        }
+        else if (wp == BROWSER_NEWTAB)
+        {
+            OpenBrowserTab((const wchar_t *)lp);
+            free((void *)lp);
+        }
+        else if (Tabs_Page() == PAGE_BROWSER)
+            UpdateTitle(); /* also repaints the tabs */
+        else
+            Tabs_Redraw();
+        return 0;
+    case WM_MOVE:
+        Browser_Moved();
+        break;
     case WM_APP_SPLIT:
         ToggleSplit();
         return 0;
@@ -2809,10 +3064,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         Command(ID_CLOSEFOLDER);
         return 0;
     case WM_APP_TREENAME:
+    {
+        int active = Tree_Use((int)wp); /* the pane the name was typed in */
         Tree_NameDone(hwnd);
+        Tree_Use(active);
+    }
         return 0;
     case WM_APP_TREEBUTTON:
         Tree_Button(hwnd, (int)wp);
+        return 0;
+    case WM_APP_TREEACTIVE:
+        g_hasFolder = Tree_Folder()[0] != 0;
+        EnableMenuItem(g_menu, ID_CLOSEFOLDER, g_hasFolder ? MF_ENABLED : MF_GRAYED);
+        UpdateGit();
+        InvalidateRect(hwnd, NULL, FALSE); /* the line moves */
         return 0;
     case WM_APP_FILEOP:
         return FileOp((int)wp, (const TreeFile *)lp);
@@ -2849,6 +3114,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_DIFFCLOSE:
         CloseDiff();
         return 0;
+    case WM_APP_TREEBROWSE:
+    {
+        wchar_t *path = (wchar_t *)lp;
+        wchar_t url[BROWSER_URL_MAX];
+        DWORD len = BROWSER_URL_MAX;
+        int i = Tabs_Find(path);
+        /* the page is read from the disk: save unsaved changes first, as "run" does */
+        if (i >= 0)
+        {
+            CloseDiff();
+            SwitchTab(i);
+        }
+        if ((i < 0 || !Dirty() || Save(0)) && SUCCEEDED(UrlCreateFromPathW(path, url, &len, 0)))
+            OpenBrowserTab(url);
+        free(path);
+        return 0;
+    }
     case WM_APP_OPENFILE:
     {
         wchar_t *path = (wchar_t *)lp;
@@ -2865,6 +3147,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if ((HWND)wp == hwnd && LOWORD(lp) == HTCLIENT && pt.y >= CAPTION && OnSplitter(pt.x))
         {
             SetCursor(LoadCursorW(NULL, IDC_SIZEWE));
+            return TRUE;
+        }
+        if ((HWND)wp == hwnd && OnTreeGap(pt.x, pt.y))
+        {
+            SetCursor(LoadCursorW(NULL, IDC_SIZENS));
             return TRUE;
         }
         if ((HWND)wp == hwnd && OnPreviewSplitter(pt.x, pt.y))
@@ -2885,6 +3172,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_drag = 1;
             SetCapture(hwnd);
         }
+        else if (OnTreeGap((short)LOWORD(lp), (short)HIWORD(lp)))
+        {
+            g_dragTreeGap = 1;
+            SetCapture(hwnd);
+        }
         else if (OnPreviewSplitter((short)LOWORD(lp), (short)HIWORD(lp)))
         {
             g_dragPreview = 1;
@@ -2901,7 +3193,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_MOUSEMOVE:
-        if (g_drag)
+        if (g_dragTreeGap)
+        {
+            RECT c;
+            int room, ratio;
+            GetClientRect(hwnd, &c);
+            room = c.bottom - STATUS - PAD_Y - CAPTION - PAD_TOP - SPLIT;
+            if (room > 0)
+            {
+                ratio = ((short)HIWORD(lp) - CAPTION - PAD_TOP - SPLIT / 2) * 1000 / room;
+                g_treeRatio = ratio < 150 ? 150 : ratio > 850 ? 850
+                                                              : ratio;
+                Layout();
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+        }
+        else if (g_drag)
             DragTree((short)LOWORD(lp));
         else if (g_dragPreview)
         {
@@ -2924,11 +3231,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_LBUTTONUP:
-        if (g_drag || g_dragSplit || g_dragPreview)
+        if (g_drag || g_dragSplit || g_dragPreview || g_dragTreeGap)
             ReleaseCapture();
         return 0;
     case WM_CAPTURECHANGED:
-        g_drag = g_dragSplit = g_dragPreview = 0;
+        g_drag = g_dragSplit = g_dragPreview = g_dragTreeGap = 0;
         return 0;
     case WM_CLOSE:
         if (Quit())
@@ -2957,6 +3264,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_DESTROY:
         RevokeDragDrop(hwnd);
+        Browser_Shutdown();
         Backup_Shutdown();
         Terminal_Shutdown();
         PostQuitMessage(0);
@@ -3003,6 +3311,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         {FCONTROL | FSHIFT | FVIRTKEY, 'F', ID_SEARCH},
         {FCONTROL | FVIRTKEY, VK_OEM_2, ID_COMMENT}, /* the / key */
         {FALT | FVIRTKEY, 'Z', ID_WRAP},
+        {FCONTROL | FSHIFT | FVIRTKEY, 'B', ID_BROWSER},
     };
 
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -3081,6 +3390,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     if (!g_tree)
         return 1;
     Tabs_Create(hwnd, g_edit, inst);
+    Browser_Init(hwnd, inst);   /* WebView2 itself starts with the first browser tab */
     Sci(SCI_SETREADONLY, 1, 0); /* the first tab is the welcome page */
     Backup_Init(inst);
     Find_Create(hwnd, g_edit, inst);
@@ -3116,6 +3426,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         g_showTree = g_session.showTree != 0;
     }
     if (restore)
+    {
+        g_splitTree = g_session.splitTree != 0;
+        if (g_session.treeRatio >= 150 && g_session.treeRatio <= 850)
+            g_treeRatio = g_session.treeRatio;
+        if (g_splitTree)
+            g_showTree = g_session.showTree != 0;
+        CheckMenuItem(g_menu, ID_TREESPLIT, g_splitTree ? MF_CHECKED : MF_UNCHECKED);
+        Tree_Use(1);
+        Tree_OpenPath(g_session.folder2);
+        Tree_Use(0);
+    }
+    if (restore)
         g_treeWidth = g_session.treeWidth;
     Layout();
     Git_Init(hwnd);
@@ -3126,7 +3448,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
                                                L"次を検索", L"前を検索", L"行へ移動", L"ファイルツリー", L"Git パネル", L"エディターを分割",
                                                L"Markdown プレビュー", L"ターミナル", L"新しいターミナル", L"実行", L"停止",
                                                L"ファイルをすぐ開く", L"フォルダー内を検索", L"行コメントの切り替え",
-                                               L"行の折り返し"};
+                                               L"行の折り返し",
+                                               L"ブラウザー タブ"};
         g_keyTable = keys;
         g_keyTotal = ARRAYSIZE(keys);
         Settings_SetKeys(keys, g_keyTotal, g_keyIds, names, ARRAYSIZE(g_keyIds));

@@ -28,7 +28,7 @@ static HWND g_view, g_text;
 static CreateLexerFn g_create;
 static wchar_t g_path[MAX_PATH];
 static Diff g_diff;
-static int g_hot; /* 1 open, 2 close */
+static int g_hot;                     /* 1 open, 2 close */
 static char g_commit[64], g_next[64]; /* "" for the working file */
 static int g_drag;                    /* 1 the vertical bar, 2 the horizontal */
 
@@ -105,7 +105,8 @@ static void Fill(void)
             Sci(SCI_MARGINSETSTYLE, i, STYLE_LINENUMBER);
             if (line->kind == ' ')
                 continue;
-            Sci(SCI_MARKERADD, i, line->kind == '+' ? MARK_ADD : line->kind == '-' ? MARK_DEL : MARK_HUNK);
+            Sci(SCI_MARKERADD, i, line->kind == '+' ? MARK_ADD : line->kind == '-' ? MARK_DEL
+                                                                                   : MARK_HUNK);
             if (line->kind == '@')
             {
                 sptr_t start = Sci(SCI_POSITIONFROMLINE, i, 0);
@@ -259,7 +260,8 @@ static void Drag(LPARAM lp)
     at = (g_drag == 1 ? GET_Y_LPARAM(lp) - track.top : GET_X_LPARAM(lp) - track.left) - size / 2;
     if (length <= size)
         return;
-    at = at < 0 ? 0 : at > length - size ? length - size : at;
+    at = at < 0 ? 0 : at > length - size ? length - size
+                                         : at;
     Sci(g_drag == 1 ? SCI_SETFIRSTVISIBLELINE : SCI_SETXOFFSET, MulDiv(at, total - page, length - size), 0);
     InvalidateRect(g_view, NULL, FALSE);
 }
@@ -303,11 +305,25 @@ static void Paint(HWND hwnd)
     }
     for (i = 1; i <= 2; i++)
     {
+        static HFONT icons; /* the same x as on the tabs */
+        HGDIOBJ before = NULL;
         r = Button(i);
-        SetDCBrushColor(dc, g_hot == i ? RGB(62, 68, 80) : i == 1 ? RGB(42, 46, 55) : RGB(24, 26, 31));
-        FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+        if (g_hot == i) /* otherwise only the text, on the header's own color */
+        {
+            SetDCBrushColor(dc, RGB(62, 68, 80));
+            FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+        }
         SetTextColor(dc, RGB(204, 204, 204));
-        DrawTextW(dc, i == 1 ? L"ファイルを開く" : L"×", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (i == 2)
+        {
+            if (!icons)
+                icons = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                                    0, 0, CLEARTYPE_QUALITY, 0, L"Segoe MDL2 Assets");
+            before = SelectObject(dc, icons);
+        }
+        DrawTextW(dc, i == 1 ? L"ファイルを開く" : L"\xE711", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (before)
+            SelectObject(dc, before);
     }
     EndPaint(hwnd, &ps);
 }
@@ -316,7 +332,8 @@ static int ButtonAt(LPARAM lp)
 {
     POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     RECT open = Button(1), close = Button(2);
-    return PtInRect(&open, pt) ? 1 : PtInRect(&close, pt) ? 2 : 0;
+    return PtInRect(&open, pt) ? 1 : PtInRect(&close, pt) ? 2
+                                                          : 0;
 }
 
 static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
