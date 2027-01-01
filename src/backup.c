@@ -83,7 +83,6 @@ static void CopyName(wchar_t *out, unsigned id, const wchar_t *ext)
     swprintf_s(out, MAX_PATH, L"%s\\%u.%s", g_dir, id, ext);
 }
 
-/* write a temporary file first, so a crash here keeps the previous copy */
 static int Write(unsigned id, const Header *h, const char *text)
 {
     wchar_t file[MAX_PATH], tmp[MAX_PATH];

@@ -12,11 +12,12 @@ set "VCVARS="
 set "SCI=third_party\scintilla"
 set "LEX=third_party\lexilla"
 set "VT=third_party\libvterm"
+set "LG=third_party\libgit2"
 
 rem --- add new .c files here only ---
-set "SOURCES=src\main.c src\tree.c src\ui.c src\lang.c src\caption.c src\autoedit.c src\find.c src\tabs.c src\session.c src\backup.c src\run.c src\image.c src\colors.c src\gotoline.c src\minimap.c src\terminal.c"
+set "SOURCES=src\main.c src\tree.c src\ui.c src\lang.c src\caption.c src\autoedit.c src\find.c src\tabs.c src\session.c src\backup.c src\run.c src\image.c src\colors.c src\gotoline.c src\minimap.c src\terminal.c src\dialog.c src\git.c src\changes.c src\gitpanel.c src\gitdiff.c src\diffview.c src\github.c src\gitsync.c src\account.c src\repos.c src\gitview.c src\publish.c src\preview.c src\welcome.c src\settings.c src\theme.c src\palette.c"
 
-for %%F in (%SOURCES% src\app.rc src\promeditor.ico %SCI%\win32\scintilla.mak %LEX%\src\lexilla.mak %VT%\src\vterm.c) do if not exist "%%F" (
+for %%F in (%SOURCES% src\app.rc src\promeditor.ico %SCI%\win32\scintilla.mak %LEX%\src\lexilla.mak %VT%\src\vterm.c %LG%\CMakeLists.txt) do if not exist "%%F" (
     echo [ERROR] %%F not found.
     set "EXITCODE=1"
 )
@@ -63,6 +64,20 @@ if not exist "%LEX%\bin\Lexilla.dll" (
     popd
 )
 
+rem --- git (libgit2), built once with CMake ---
+if exist "build\libgit2\git2.dll" goto :libgit2_ok
+where cmake >nul 2>nul
+if errorlevel 1 (
+    echo [ERROR] CMake not found. In the Visual Studio Installer add
+    echo         "C++ CMake tools for Windows".
+    goto :fail
+)
+cmake -S %LG% -B build\libgit2 -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_TESTS=OFF -DBUILD_CLI=OFF -DUSE_HTTPS=WinHTTP
+if errorlevel 1 goto :fail
+cmake --build build\libgit2
+if errorlevel 1 goto :fail
+:libgit2_ok
+
 rem --- terminal emulation (libvterm) ---
 if not exist build\vterm mkdir build\vterm
 cl /nologo /c /O2 /w /utf-8 /I%VT%\include /Fobuild\vterm\ %VT%\src\*.c
@@ -72,7 +87,7 @@ rem --- application icon ---
 rc /nologo /fo build\app.res src\app.rc
 if errorlevel 1 goto :fail
 
-cl /nologo /O2 /W3 /utf-8 /DUNICODE /D_UNICODE /I%SCI%\include /I%LEX%\include /I%VT%\include /Fobuild\ /Febuild\PromEditor.exe %SOURCES% build\vterm\*.obj build\app.res user32.lib gdi32.lib comdlg32.lib comctl32.lib ole32.lib uuid.lib uxtheme.lib dwmapi.lib shell32.lib windowscodecs.lib msimg32.lib imm32.lib /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
+cl /nologo /O2 /W3 /utf-8 /DUNICODE /D_UNICODE /I%SCI%\include /I%LEX%\include /I%VT%\include /I%LG%\include /Fobuild\ /Febuild\PromEditor.exe %SOURCES% build\vterm\*.obj build\app.res build\libgit2\git2.lib user32.lib gdi32.lib comdlg32.lib comctl32.lib ole32.lib uuid.lib uxtheme.lib dwmapi.lib shell32.lib windowscodecs.lib msimg32.lib imm32.lib winhttp.lib advapi32.lib /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
 if errorlevel 1 goto :fail
 copy /y "%SCI%\bin\Scintilla.dll" build\ >nul || goto :fail
 copy /y "%LEX%\bin\Lexilla.dll" build\ >nul || goto :fail
@@ -80,6 +95,9 @@ copy /y "%SCI%\License.txt" build\Scintilla-License.txt >nul || goto :fail
 copy /y "%LEX%\License.txt" build\Lexilla-License.txt >nul || goto :fail
 
 copy /y "%VT%\LICENSE" build\libvterm-License.txt >nul || goto :fail
+
+copy /y "build\libgit2\git2.dll" build\ >nul || goto :fail
+copy /y "%LG%\COPYING" build\libgit2-License.txt >nul || goto :fail
 
 echo [OK] build\PromEditor.exe
 if /i "%~1"=="run" start "" "build\PromEditor.exe"

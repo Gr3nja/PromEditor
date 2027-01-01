@@ -8,8 +8,11 @@
 #include <wchar.h>
 #include "tree.h"
 #include "ui.h"
+#include "git.h"
+#include "dialog.h"
 #include "tabs.h" /* TABS_H: the header lines up with the tabs */
 #include "find.h" /* WM_APP_FINDBAR: lay out again */
+#include "theme.h"
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
@@ -215,6 +218,13 @@ static LRESULT CALLBACK TreeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT
 
 static void CreateHeader(HWND parent, HINSTANCE inst);
 
+void Tree_Retheme(void)
+{
+    SetWindowTheme(g_tree, Theme_Dark(0) ? L"DarkMode_Explorer" : L"Explorer", NULL);
+    TreeView_SetBkColor(g_tree, RGB(24, 26, 31));
+    TreeView_SetTextColor(g_tree, RGB(204, 204, 204));
+}
+
 HWND Tree_Create(HWND parent, HINSTANCE inst)
 {
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_TREEVIEW_CLASSES};
@@ -224,9 +234,7 @@ HWND Tree_Create(HWND parent, HINSTANCE inst)
         return NULL;
     SetWindowSubclass(g_tree, TreeProc, 1, 0);
     CreateHeader(parent, inst);
-    SetWindowTheme(g_tree, L"DarkMode_Explorer", NULL);
-    TreeView_SetBkColor(g_tree, RGB(24, 26, 31));
-    TreeView_SetTextColor(g_tree, RGB(204, 204, 204));
+    Tree_Retheme();
     SendMessageW(g_tree, WM_SETFONT, (WPARAM)TreeFont(), TRUE);
     TreeView_SetItemHeight(g_tree, 22);
     TreeView_SetIndent(g_tree, 16);
@@ -341,7 +349,7 @@ static const wchar_t *NameOf(const wchar_t *path)
 
 static void Failed(HWND parent, const wchar_t *text)
 {
-    MessageBoxW(parent, text, L"PromEditor", MB_ICONERROR);
+    Dialog_Box(parent, text, L"PromEditor", MB_ICONERROR);
 }
 
 static int TellTabs(HWND parent, int op, const wchar_t *path, const wchar_t *newPath)
@@ -369,6 +377,23 @@ static HTREEITEM InsertSorted(HTREEITEM parent, const wchar_t *path, int isDir)
         after = item;
     }
     return AddItem(parent, after, path, isDir);
+}
+
+/* the tree makes the name box taller than the row: hold it to the row's height */
+static LRESULT CALLBACK NameBoxProc(HWND box, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref)
+{
+    RECT row;
+    if (msg == WM_WINDOWPOSCHANGING && g_edit && TreeView_GetItemRect(g_tree, g_edit, &row, TRUE))
+    {
+        WINDOWPOS *pos = (WINDOWPOS *)lp;
+        if (!(pos->flags & SWP_NOMOVE))
+            pos->y = row.top;
+        if (!(pos->flags & SWP_NOSIZE))
+            pos->cy = row.bottom - row.top;
+    }
+    else if (msg == WM_NCDESTROY)
+        RemoveWindowSubclass(box, NameBoxProc, id);
+    return DefSubclassProc(box, msg, wp, lp);
 }
 
 static void EditName(HTREEITEM item, int isNew)
@@ -446,7 +471,7 @@ static void Delete(HWND parent, HTREEITEM item)
     }
     swprintf_s(text, ARRAYSIZE(text), L"「%s」をごみ箱に移動しますか?%s", NameOf(path),
                flags & FILE_MODIFIED ? L"\n\n未保存の変更があるタブは、閉じずに残します。" : L"");
-    if (MessageBoxW(parent, text, L"PromEditor", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
+    if (Dialog_Box(parent, text, L"PromEditor", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
         return;
     wcscpy_s(from, MAX_PATH, path); /* the list ends with two zeros */
     op.hwnd = parent;
@@ -564,7 +589,7 @@ static RECT ButtonRect(int i, int width)
 {
     RECT r;
     int x = width - 4 - (BTN_COUNT - i) * BTN_W;
-    SetRect(&r, x, (TABS_H - BTN_W) / 2, x + BTN_W, (TABS_H + BTN_W) / 2);
+    SetRect(&r, x, TABS_H, x + BTN_W, TREE_HEAD_H); /* on the folder row */
     return r;
 }
 
@@ -574,7 +599,7 @@ static int ButtonAt(HWND hwnd, LPARAM lp)
     RECT c;
     int i;
     GetClientRect(hwnd, &c);
-    if (!g_folder[0])
+    if (!g_folder[0] || pt.y < TABS_H)
         return -1; /* just a title */
     for (i = 0; i < BTN_COUNT; i++)
     {
@@ -647,14 +672,20 @@ static void PaintHeader(HWND hwnd)
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(204, 204, 204));
 
-    oldFont = SelectObject(dc, icons);
-    SetRect(&r, 4, 0, 22, c.bottom);
+    oldFont = SelectObject(dc, TreeFont());
+    SetTextColor(dc, RGB(170, 175, 186));
+    SetRect(&r, 16, 0, c.right - 6, TABS_H);
+    DrawTextW(dc, L"エクスプローラー", -1, &r, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SetTextColor(dc, RGB(204, 204, 204));
+
+    SelectObject(dc, icons);
+    SetRect(&r, 0, TABS_H, 16, c.bottom); /* the column of the arrows below */
     if (g_folder[0])
         DrawTextW(dc, g_closed ? L"\xE76C" : L"\xE70D", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     SelectObject(dc, bold);
-    SetRect(&r, g_folder[0] ? 24 : 16, 0, g_near && g_folder[0] ? ButtonRect(0, c.right).left - 4 : c.right - 6, c.bottom);
-    if (r.right > r.left)
-        DrawTextW(dc, g_folder[0] ? NameOf(g_folder) : L"エクスプローラー", -1, &r, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SetRect(&r, 18, TABS_H, g_near ? ButtonRect(0, c.right).left - 4 : c.right - 6, c.bottom);
+    if (g_folder[0] && r.right > r.left)
+        DrawTextW(dc, NameOf(g_folder), -1, &r, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     oldPen = SelectObject(dc, GetStockObject(DC_PEN));
     oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
@@ -756,13 +787,13 @@ static void CreateHeader(HWND parent, HINSTANCE inst)
     }
 }
 
-void Tree_MoveHeader(int show, int y, int width)
+void Tree_MoveHeader(int show, int x, int y, int width)
 {
     int i;
     ShowWindow(g_head, show ? SW_SHOW : SW_HIDE);
     if (!show)
         return;
-    MoveWindow(g_head, 0, y, width, TABS_H, TRUE);
+    MoveWindow(g_head, x, y, width, TREE_HEAD_H, TRUE);
     SendMessageW(g_tip, TTM_ACTIVATE, g_folder[0] != 0, 0); /* no buttons without a folder */
     for (i = 0; i < BTN_COUNT; i++)
     {
@@ -774,6 +805,81 @@ void Tree_MoveHeader(int show, int y, int width)
         SendMessageW(g_tip, TTM_NEWTOOLRECTW, 0, (LPARAM)&tool);
     }
     InvalidateRect(g_head, NULL, FALSE);
+}
+
+/* appends "/path" to the open folder's .gitignore, creating the file if there is none */
+static void AddToGitignore(HWND parent, const wchar_t *path, int isDir)
+{
+    wchar_t file[MAX_PATH];
+    char name[MAX_PATH * 3], line[MAX_PATH * 6], *old, *p, *end;
+    const char *c;
+    HANDLE h;
+    DWORD size, done = 0;
+    size_t n = 0, len;
+    int found = 0, ok = 1;
+
+    if (_snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%s\\.gitignore", g_folder) < 0 ||
+        !WideCharToMultiByte(CP_UTF8, 0, path + wcslen(g_folder) + 1, -1, name, sizeof(name), NULL, NULL))
+    {
+        Failed(parent, L"パスが長すぎるため、.gitignore に追加できません。");
+        return;
+    }
+    /* from this folder only; [ and ] would otherwise be a pattern */
+    line[n++] = '/';
+    for (c = name; *c; c++)
+    {
+        if (*c == '[' || *c == ']')
+            line[n++] = '\\';
+        line[n++] = *c == '\\' ? '/' : *c;
+    }
+    if (isDir)
+        line[n++] = '/';
+    line[n] = 0;
+
+    h = CreateFileW(file, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+    {
+        Failed(parent, L".gitignore を開けません。");
+        return;
+    }
+    size = GetFileSize(h, NULL);
+    old = size < 4 * 1024 * 1024 ? (char *)malloc(size + 1) : NULL;
+    if (!old || !ReadFile(h, old, size, &done, NULL) || done != size)
+        ok = 0;
+    else
+    {
+        old[size] = 0;
+        /* already listed? */
+        p = old;
+        if (!strncmp(p, "\xEF\xBB\xBF", 3))
+            p += 3;
+        for (; *p && !found; p = *end ? end + 1 : end)
+        {
+            end = p + strcspn(p, "\n");
+            len = end - p;
+            if (len && p[len - 1] == '\r')
+                len--;
+            found = len == n && !memcmp(p, line, n);
+        }
+        if (!found)
+        {
+            const char *eol = strstr(old, "\r\n") ? "\r\n" : "\n";
+            SetFilePointer(h, 0, NULL, FILE_END);
+            if (size && old[size - 1] != '\n')
+                ok = WriteFile(h, eol, (DWORD)strlen(eol), &done, NULL);
+            ok = ok && WriteFile(h, line, (DWORD)n, &done, NULL) && WriteFile(h, eol, (DWORD)strlen(eol), &done, NULL);
+        }
+    }
+    free(old);
+    CloseHandle(h);
+    if (!ok)
+    {
+        Failed(parent, L".gitignore に書き込めませんでした。");
+        return;
+    }
+    Refresh(TVI_ROOT, g_folder); /* shows a new .gitignore */
+    InvalidateRect(g_tree, NULL, FALSE);
+    Git_Refresh(g_folder);
 }
 
 void Tree_ShowMenu(HWND parent, LPARAM lp)
@@ -788,6 +894,7 @@ void Tree_ShowMenu(HWND parent, LPARAM lp)
         M_COPYREL,
         M_RENAME,
         M_DELETE,
+        M_IGNORE,
         M_CLOSE
     };
     HTREEITEM item = (HTREEITEM)lp;
@@ -815,6 +922,8 @@ void Tree_ShowMenu(HWND parent, LPARAM lp)
         AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
         AppendMenuW(menu, MF_STRING, M_RENAME, L"名前の変更...");
         AppendMenuW(menu, MF_STRING, M_DELETE, L"削除");
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(menu, MF_STRING, M_IGNORE, L".gitignore に追加");
     }
     else
     {
@@ -850,6 +959,9 @@ void Tree_ShowMenu(HWND parent, LPARAM lp)
         break;
     case M_DELETE:
         Delete(parent, item);
+        break;
+    case M_IGNORE:
+        AddToGitignore(parent, node->path, node->isDir);
         break;
     case M_CLOSE:
         SendMessageW(parent, WM_APP_CLOSEFOLDER, 0, 0);
@@ -948,7 +1060,7 @@ static void FitName(TVITEMW *item)
         level++;
     if (GetWindowRgnBox(g_tree, &visible) == ERROR)
         return;
-    room = visible.right - (level + 1) * (int)TreeView_GetIndent(g_tree) - 12;
+    room = visible.right - (level + 1) * (int)TreeView_GetIndent(g_tree) - 28; /* M or U */
     if (room < 0)
         room = 0;
 
@@ -995,6 +1107,52 @@ static void DrawGuides(const NMCUSTOMDRAW *cd)
     SelectObject(cd->hdc, old);
 }
 
+/* files only: the mark takes the column where a folder has its arrow */
+static void DrawItemIcon(const NMCUSTOMDRAW *cd)
+{
+    const Node *node = (const Node *)cd->lItemlParam;
+    RECT r;
+    int saved, selected;
+
+    if (!node || node->isDir || !TreeView_GetItemRect(g_tree, (HTREEITEM)cd->dwItemSpec, &r, TRUE))
+        return;
+    selected = (TreeView_GetItemState(g_tree, (HTREEITEM)cd->dwItemSpec, TVIS_SELECTED) & TVIS_SELECTED) != 0;
+    r.right = r.left;
+    r.left -= (int)TreeView_GetIndent(g_tree);
+    saved = SaveDC(cd->hdc);
+    SetBkMode(cd->hdc, TRANSPARENT);
+    SetTextColor(cd->hdc, selected ? RGB(255, 255, 255) : RGB(145, 149, 160));
+    Tabs_FileIcon(cd->hdc, node->path, &r);
+    RestoreDC(cd->hdc, saved);
+}
+
+static int ItemState(const NMCUSTOMDRAW *cd)
+{
+    const Node *node = (const Node *)cd->lItemlParam;
+    if (!node)
+        return GIT_CLEAN;
+    return node->isDir ? Git_FolderState(node->path) : Git_State(node->path);
+}
+
+/* files only: M or U at the right end of the row; a folder just has the color */
+static void DrawGitMark(const NMCUSTOMDRAW *cd)
+{
+    const Node *node = (const Node *)cd->lItemlParam;
+    int state = ItemState(cd), saved;
+    RECT r = cd->rc, visible;
+
+    if (!state || node->isDir || GetWindowRgnBox(g_tree, &visible) == ERROR)
+        return;
+    r.right = visible.right - 8;
+    r.left = r.right - 14;
+    saved = SaveDC(cd->hdc);
+    SetBkMode(cd->hdc, TRANSPARENT);
+    SetTextColor(cd->hdc, Git_Color(state));
+    SelectObject(cd->hdc, TreeFont());
+    DrawTextW(cd->hdc, Git_Letter(state), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    RestoreDC(cd->hdc, saved);
+}
+
 LRESULT Tree_Notify(HWND parent, NMHDR *hdr)
 {
     NMTREEVIEWW *tv = (NMTREEVIEWW *)hdr;
@@ -1005,9 +1163,18 @@ LRESULT Tree_Notify(HWND parent, NMHDR *hdr)
         if (cd->dwDrawStage == CDDS_PREPAINT)
             return CDRF_NOTIFYITEMDRAW;
         if (cd->dwDrawStage == CDDS_ITEMPREPAINT)
-            return CDRF_NOTIFYPOSTPAINT; /* drawn as usual, then the lines */
+        {
+            int state = ItemState(cd);
+            if (state)
+                ((NMTVCUSTOMDRAW *)cd)->clrText = Git_Color(state);
+            return CDRF_NOTIFYPOSTPAINT; /* drawn as usual, then the icon and lines */
+        }
         if (cd->dwDrawStage == CDDS_ITEMPOSTPAINT)
+        {
+            DrawItemIcon(cd);
             DrawGuides(cd);
+            DrawGitMark(cd);
+        }
         return CDRF_DODEFAULT;
     }
     else if (hdr->code == TVN_GETDISPINFOW)
@@ -1066,6 +1233,7 @@ LRESULT Tree_Notify(HWND parent, NMHDR *hdr)
             return TRUE;           /* only the menu starts editing, not a slow double click */
         name = NameOf(node->path); /* the label may be shortened */
         dot = node->isDir ? NULL : wcsrchr(name, L'.');
+        SetWindowSubclass(box, NameBoxProc, 1, 0); /* before the tree sizes it */
         SetWindowTextW(box, name);
         SendMessageW(box, EM_SETLIMITTEXT, MAX_PATH - 1, 0);
         /* select the name without the extension, after the tree has selected all */

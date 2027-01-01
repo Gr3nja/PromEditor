@@ -6,6 +6,7 @@
 #include "find.h"
 #include "ui.h"
 #include "caption.h"
+#include "theme.h"
 
 #define ROW 34
 #define TEXT_MAX 256
@@ -191,6 +192,12 @@ static void Close(void)
     ShowWindow(g_bar, SW_HIDE);
     SendMessageW(g_main, WM_APP_FINDBAR, 0, 0);
     SetFocus(g_edit);
+}
+
+void Find_Close(void)
+{
+    if (Find_Height())
+        Close();
 }
 
 static void Fill(HDC dc, const RECT *r, COLORREF color)
@@ -496,4 +503,10 @@ int Find_Message(const MSG *msg)
     else
         return 0;
     return 1;
+}
+
+void Find_Retheme(void)
+{
+    DeleteObject(g_boxBrush);
+    g_boxBrush = CreateSolidBrush(RGB(24, 26, 31));
 }

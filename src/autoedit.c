@@ -3,6 +3,8 @@
 #include <string.h>
 #include "Scintilla.h"
 #include "autoedit.h"
+#define THEME_AREA 1
+#include "theme.h"
 
 #define INDIC_AUTO 8 /* marks closers that were inserted automatically */
 #define MAX_INDENT 256
@@ -242,7 +244,7 @@ void AutoEdit_Init(HWND e)
     Msg(e, SCI_AUTOCSETORDER, SC_ORDER_PERFORMSORT, 0);
     Msg(e, SCI_AUTOCSETMAXHEIGHT, 8, 0);
     Msg(e, SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST, RGBA(212, 212, 212));
-    Msg(e, SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_BACK, RGBA(24, 26, 31));
+    Msg(e, SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_BACK, RGBA(35, 38, 46));
     Msg(e, SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED, RGBA(255, 255, 255));
     Msg(e, SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED_BACK, RGBA(38, 79, 120));
 }

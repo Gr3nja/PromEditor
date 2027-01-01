@@ -3,14 +3,16 @@
 #include <windowsx.h>
 #include "Scintilla.h"
 #include "minimap.h"
+#define THEME_AREA 1
+#include "theme.h"
 
 #define PITCH 3 /* pixels per line: 2 drawn + 1 gap */
 #define PAD 8
 #define LINE_BYTES 400
-#define BACK RGB(35, 38, 46)
+#define BACK RGB(18, 20, 24)
 
-static HWND g_edit, g_map;
-static int g_hot, g_drag;
+/* one map for each view of a split; g_edit and g_map are the pair in use */
+static HWND g_edits[2], g_maps[2], g_edit, g_map, g_hot, g_drag;
 static int g_dragY;
 static sptr_t g_dragTop;
 
@@ -34,9 +36,16 @@ static void GetView(View *v)
     GetClientRect(g_map, &r);
     v->height = r.bottom;
     v->lines = Sci(SCI_GETLINECOUNT, 0, 0);
-    v->screen = Sci(SCI_LINESONSCREEN, 0, 0);
-    v->top = Sci(SCI_GETFIRSTVISIBLELINE, 0, 0);
-    v->max = v->lines > v->screen ? v->lines - v->screen : 0;
+    {
+        /* the map counts lines of the document; a wrapped line takes several rows */
+        sptr_t row = Sci(SCI_GETFIRSTVISIBLELINE, 0, 0), rows = Sci(SCI_LINESONSCREEN, 0, 0);
+        sptr_t total = Sci(SCI_VISIBLEFROMDOCLINE, v->lines - 1, 0) + Sci(SCI_WRAPCOUNT, v->lines - 1, 0);
+        v->top = Sci(SCI_DOCLINEFROMVISIBLE, row, 0);
+        v->screen = Sci(SCI_DOCLINEFROMVISIBLE, row + rows, 0) - v->top;
+        v->max = total > rows ? Sci(SCI_DOCLINEFROMVISIBLE, total - rows, 0) : 0;
+        if (v->screen < 1)
+            v->screen = 1;
+    }
     fit = v->height / PITCH;
     /* a long file scrolls the map in step with the editor */
     v->first = v->lines > fit && v->max ? v->top * (v->lines - fit) / v->max : 0;
@@ -108,7 +117,7 @@ static void DrawLines(DWORD *px, int width, const View *v)
 /* lighten the part that the editor is showing */
 static void DrawSlider(DWORD *px, int width, const View *v)
 {
-    int add = g_drag ? 30 : g_hot ? 24
+    int add = g_drag == g_map ? 30 : g_hot == g_map ? 24
                                   : 15;
     int y = (int)(v->top - v->first) * PITCH, bottom = y + (int)v->screen * PITCH, x;
 
@@ -162,7 +171,7 @@ static void Paint(HWND hwnd)
 static void ScrollTo(const View *v, sptr_t top)
 {
     top = top > v->max ? v->max : top;
-    Sci(SCI_SETFIRSTVISIBLELINE, top < 0 ? 0 : top, 0);
+    Sci(SCI_SETFIRSTVISIBLELINE, Sci(SCI_VISIBLEFROMDOCLINE, top < 0 ? 0 : top, 0), 0);
     InvalidateRect(g_map, NULL, FALSE);
 }
 
@@ -175,9 +184,9 @@ static void Press(int y)
     /* outside the slider: center the clicked line first */
     if (line < v.top || line >= v.top + v.screen)
         ScrollTo(&v, line - v.screen / 2);
-    g_drag = 1;
+    g_drag = g_map;
     g_dragY = y;
-    g_dragTop = Sci(SCI_GETFIRSTVISIBLELINE, 0, 0);
+    g_dragTop = Sci(SCI_DOCLINEFROMVISIBLE, Sci(SCI_GETFIRSTVISIBLELINE, 0, 0), 0);
     SetCapture(g_map);
     InvalidateRect(g_map, NULL, FALSE);
 }
@@ -196,6 +205,9 @@ static void Drag(int y)
 
 static LRESULT CALLBACK MapProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    int i = hwnd == g_maps[1];
+    g_map = hwnd;
+    g_edit = g_edits[i];
     switch (msg)
     {
     case WM_PAINT:
@@ -212,15 +224,15 @@ static LRESULT CALLBACK MapProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         TrackMouseEvent(&track);
         if (g_drag)
             Drag(GET_Y_LPARAM(lp));
-        else if (!g_hot)
+        else if (g_hot != hwnd)
         {
-            g_hot = 1;
+            g_hot = hwnd;
             InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
     }
     case WM_MOUSELEAVE:
-        g_hot = 0;
+        g_hot = NULL;
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     case WM_LBUTTONUP:
@@ -228,7 +240,7 @@ static LRESULT CALLBACK MapProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ReleaseCapture();
         return 0;
     case WM_CAPTURECHANGED:
-        g_drag = 0;
+        g_drag = NULL;
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     case WM_MOUSEWHEEL:
@@ -237,33 +249,38 @@ static LRESULT CALLBACK MapProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-void Minimap_Create(HWND main, HWND edit, HINSTANCE inst)
+void Minimap_Create(HWND main, HWND edit, HWND other, HINSTANCE inst)
 {
     WNDCLASSW wc = {0};
-    g_edit = edit;
+    int i;
+    g_edits[0] = edit;
+    g_edits[1] = other;
     wc.lpfnWndProc = MapProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc.lpszClassName = L"PromEditorMinimap";
     RegisterClassW(&wc);
-    g_map = CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD,
-                            0, 0, 0, 0, main, NULL, inst, NULL);
+    for (i = 0; i < 2; i++)
+        g_maps[i] = CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD,
+                                    0, 0, 0, 0, main, NULL, inst, NULL);
 }
 
-void Minimap_Show(int x, int y, int height)
+void Minimap_Show(int view, int x, int y, int height)
 {
-    MoveWindow(g_map, x, y, MINIMAP_W, height, TRUE);
-    ShowWindow(g_map, SW_SHOW);
-    InvalidateRect(g_map, NULL, FALSE);
+    MoveWindow(g_maps[view], x, y, MINIMAP_W, height, TRUE);
+    ShowWindow(g_maps[view], SW_SHOW);
+    InvalidateRect(g_maps[view], NULL, FALSE);
 }
 
-void Minimap_Hide(void)
+void Minimap_Hide(int view)
 {
-    ShowWindow(g_map, SW_HIDE);
+    ShowWindow(g_maps[view], SW_HIDE);
 }
 
 void Minimap_Update(void)
 {
-    if (g_map)
-        InvalidateRect(g_map, NULL, FALSE);
+    int i;
+    for (i = 0; i < 2; i++)
+        if (g_maps[i])
+            InvalidateRect(g_maps[i], NULL, FALSE);
 }

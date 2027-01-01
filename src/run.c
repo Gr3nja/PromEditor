@@ -5,6 +5,7 @@
 #include <string.h>
 #include <wchar.h>
 #include "run.h"
+#include "dialog.h"
 
 enum
 {
@@ -134,7 +135,7 @@ int Run_Active(void)
 
 static void Error(HWND main, const wchar_t *text)
 {
-    MessageBoxW(main, text, L"PromEditor", MB_ICONERROR);
+    Dialog_Box(main, text, L"PromEditor", MB_ICONERROR);
 }
 
 static int Kind(const wchar_t *path)

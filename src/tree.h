@@ -25,7 +25,14 @@ int Tree_Editing(const MSG *msg); /* 1 = a key for the name box: no shortcuts */
 /* the header row: folder name and buttons */
 #define WM_APP_TREEBUTTON (WM_APP + 63) /* wParam = button */
 void Tree_Button(HWND parent, int button);
-void Tree_MoveHeader(int show, int y, int width);
+/* the title row, as high as the tabs, and the folder row (BTN_W in tree.c) */
+#define TREE_HEAD_H (TABS_H + 24)
+/* the explorer is a rounded panel: the space around it, and how far inside it
+   the header and the tree sit so that their square corners stay clear */
+#define TREE_PAD 6
+#define TREE_INSET 4
+void Tree_MoveHeader(int show, int x, int y, int width);
+void Tree_Retheme(void);
 int Tree_Closed(void); /* 1 = the list is folded under the header */
 
 /* sent to the main window about open tabs: wParam = one of these, lParam = TreeFile* */

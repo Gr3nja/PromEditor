@@ -6,6 +6,7 @@
 #include "gotoline.h"
 #include "find.h" /* WM_APP_FINDBAR: lay out again */
 #include "ui.h"
+#include "theme.h"
 
 #define BAR_H 34
 #define BOX_W 120
@@ -39,7 +40,7 @@ static void Preview(void)
     line = line < 1 ? 1 : line > last ? last
                                       : line;
     Sci(SCI_GOTOLINE, line - 1, 0);
-    top = line - 1 - Sci(SCI_LINESONSCREEN, 0, 0) / 2;
+    top = Sci(SCI_VISIBLEFROMDOCLINE, line - 1, 0) - Sci(SCI_LINESONSCREEN, 0, 0) / 2;
     Sci(SCI_SETFIRSTVISIBLELINE, top < 0 ? 0 : top, 0);
 }
 

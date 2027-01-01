@@ -7,6 +7,8 @@
 #include <wchar.h>
 #include "image.h"
 #include "ui.h"
+#define THEME_AREA 1
+#include "theme.h"
 
 #define MAX_PIXELS 100000000
 #define ZOOM_MIN 0.02
@@ -174,7 +176,7 @@ static void Paint(HWND hwnd)
     GetClientRect(hwnd, &all);
     back = CreateCompatibleBitmap(screen, all.right, all.bottom);
     oldBack = SelectObject(dc, back);
-    Fill(dc, &all, RGB(35, 38, 46));
+    Fill(dc, &all, RGB(18, 20, 24));
 
     w = (int)(g_width * scale + 0.5);
     h = (int)(g_height * scale + 0.5);

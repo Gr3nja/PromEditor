@@ -3,7 +3,9 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <ole2.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #include <wchar.h>
 #include "Scintilla.h"
@@ -19,16 +21,38 @@
 #include "run.h"
 #include "image.h"
 #include "colors.h"
+#include "dialog.h"
 #include "gotoline.h"
 #include "terminal.h"
 #include "minimap.h"
 #include "backup.h"
+#include "git.h"
+#include "changes.h"
+#include "gitpanel.h"
+#include "gitview.h"
+#include "publish.h"
+#include "account.h"
+#include "repos.h"
+#include "diffview.h"
+#include "preview.h"
+#include "welcome.h"
+#include "settings.h"
+#include "palette.h"
 #include <uxtheme.h>
 #include <dwmapi.h>
+#include "theme.h"
 
-static HWND g_edit;
+static HWND g_edit; /* the active view: everything works on this one */
+/* split editor: a second view. Clicking it swaps places and documents with g_edit */
+static HWND g_other;
+static int g_split, g_side; /* g_side: 1 = the active view is on the right */
+static RECT g_divider;
+static int g_ratio = 500, g_dragSplit; /* width of the left side, per thousand */
+#define GAP 5                          /* between the sides; drag to resize */
 static CreateLexerFn g_create;
 static void Layout(void);
+static void SyncOther(void);
+static void Unsplit(void);
 static const wchar_t *g_lang;
 
 static sptr_t Sci(UINT msg, uptr_t w, sptr_t l)
@@ -61,6 +85,8 @@ static void HighlightBrace(void)
 static void MarkCaretLine(int focused)
 {
     sptr_t line = Sci(SCI_LINEFROMPOSITION, Sci(SCI_GETCURRENTPOS, 0, 0), 0);
+    if (!Settings_Get()->caretLine)
+        focused = 0;
     if (focused && (Sci(SCI_MARKERGET, line, 0) & (1 << MARK_CARETLINE)))
         return;
     Sci(SCI_MARKERDELETEALL, MARK_CARETLINE, 0);
@@ -68,6 +94,29 @@ static void MarkCaretLine(int focused)
         Sci(SCI_MARKERADD, line, MARK_CARETLINE);
 }
 
+static HMODULE g_lexilla;
+static int g_theme = THEME_DARK; /* the one on screen */
+static HACCEL g_accel;
+static ACCEL *g_keyTable;
+static int g_keyTotal;
+
+/* the settings that belong to one view; tab width belongs to the document */
+static void ApplyPrefs(HWND view)
+{
+    const Prefs *p = Settings_Get();
+    SendMessageW(view, SCI_STYLESETSIZEFRACTIONAL, STYLE_DEFAULT, p->fontPx * 75);
+    SendMessageW(view, SCI_SETMARGINWIDTHN, 0, p->lineNumbers ? 48 * p->fontPx / 14 : 0);
+    SendMessageW(view, SCI_SETCARETLINEVISIBLE, p->caretLine, 0);
+    SendMessageW(view, SCI_SETTABWIDTH, p->tabWidth, 0);
+    SendMessageW(view, SCI_SETINDENT, p->tabWidth, 0);
+    SendMessageW(view, SCI_SETWRAPINDENTMODE, SC_WRAPINDENT_SAME, 0);
+    SendMessageW(view, SCI_SETWRAPMODE, p->wordWrap ? SC_WRAP_WORD : SC_WRAP_NONE, 0);
+    if (p->wordWrap)
+        SendMessageW(view, SCI_SETXOFFSET, 0, 0);
+}
+
+#undef THEME_AREA
+#define THEME_AREA 1 /* the editor's own colors */
 static void SetupEditor(HMODULE lexilla)
 {
     CreateLexerFn create = (CreateLexerFn)GetProcAddress(lexilla, "CreateLexer");
@@ -79,7 +128,7 @@ static void SetupEditor(HMODULE lexilla)
     Sci(SCI_SETLAYOUTCACHE, SC_CACHE_PAGE, 0);
     Sci(SCI_STYLESETFONT, STYLE_DEFAULT, (sptr_t) "Consolas");
     Sci(SCI_STYLESETSIZEFRACTIONAL, STYLE_DEFAULT, 1050); /* 14 px, same as the tree */
-    Sci(SCI_STYLESETBACK, STYLE_DEFAULT, RGB(35, 38, 46));
+    Sci(SCI_STYLESETBACK, STYLE_DEFAULT, RGB(18, 20, 24));
     Sci(SCI_STYLESETFORE, STYLE_DEFAULT, RGB(212, 212, 212));
     Sci(SCI_SETCARETFORE, RGB(220, 220, 220), 0);
     Sci(SCI_SETSELBACK, 1, RGB(38, 79, 120));
@@ -93,7 +142,8 @@ static void SetupEditor(HMODULE lexilla)
        shows through. 0xAABBGGRR; on the margin color it gives RGB(42, 46, 55) */
     Sci(SCI_SETMARGINMASKN, 0, 1 << MARK_CARETLINE);
     Sci(SCI_MARKERDEFINE, MARK_CARETLINE, SC_MARK_FULLRECT);
-    Sci(SCI_MARKERSETBACKTRANSLUCENT, MARK_CARETLINE, RGB(184, 208, 237) | (12u << 24));
+    Sci(SCI_MARKERSETBACKTRANSLUCENT, MARK_CARETLINE, RGB(184, 208, 237) | (37u << 24));
+    Changes_Setup(g_edit);
     Sci(SCI_SETTABWIDTH, 4, 0);
     AutoEdit_Init(g_edit);
     Sci(SCI_SETMARGINLEFT, 0, 0);
@@ -115,11 +165,14 @@ static void SetupEditor(HMODULE lexilla)
     g_create = create;
     g_lang = Lang_Apply(g_edit, g_create, L"");
 }
+#undef THEME_AREA
+#define THEME_AREA 0
 
 enum
 {
     ID_NEW = 100,
     ID_OPEN,
+    ID_SETTINGS,
     ID_SAVE,
     ID_SAVEAS,
     ID_EXIT,
@@ -127,6 +180,7 @@ enum
     ID_TOGGLE,
     ID_MENU_FILE,
     ID_MENU_VIEW,
+    ID_SPLITEDIT,
     ID_FIND,
     ID_REPLACE,
     ID_FINDNEXT,
@@ -142,26 +196,57 @@ enum
     ID_NEWTERM,
     ID_SPLITTERM,
     ID_CLOSEFOLDER,
-    ID_ENC_UTF8,
-    ID_ENC_SJIS
+    ID_ENC_UTF8, /* no longer used; kept so later numbers stay */
+    ID_ENC_SJIS,
+    ID_GITPANEL,
+    ID_PREVIEW,
+    ID_QUICKOPEN,
+    ID_SEARCH,
+    ID_COMMENT,
+    ID_WRAP,                       /* new ids go last: settings.ini keeps shortcuts by number */
+    ID_SAVE_ENC,                   /* one for each ENC_ */
+    ID_OPEN_ENC = ID_SAVE_ENC + 6, /* the same, to read the file again */
+    ID_EOL_CRLF = ID_OPEN_ENC + 6,
+    ID_EOL_LF
 };
 
-#define SPLIT 4
-#define TIMER_RUN 1 /* watches for the end of running programs */
+#define SPLIT 6      /* between the explorer and the editor; drag to resize */
+#define PANEL_R 10   /* corner radius of the panels */
+#define PANEL_CAP 6  /* below the right panel's content, for its corners */
+#define PANEL_TOP 2  /* above the tabs */
+#define TABS_INSET 5 /* the tabs stay this far from the sides, clear of the corners */
+#define PAD_TOP 1    /* under the caption: as much room below its text as above */
+#define PAD_Y 3      /* under both panels; TREE_PAD is the side gap */
+#define TIMER_RUN 1  /* watches for the end of running programs */
 #define TIMER_BACKUP 2
 #define TIMER_DISK 3 /* looks for changes made by other programs */
 #define DISK_MS 2000
-#define TIMER_OPEN 4       /* retries files that arrived while a dialog was open */
+#define TIMER_OPEN 4    /* retries files that arrived while a dialog was open */
+#define TIMER_CHANGES 5 /* compares with git shortly after typing */
+#define CHANGES_MS 150
 #define COPY_OPEN 0x50454F /* WM_COPYDATA: a path from another instance */
 #define QUEUE_MAX 128
 #define WM_APP_DISK (WM_APP + 80)          /* check the current file now */
+#define GIT_W 320                          /* the Git panel, between the explorer and the editor */
 #define TREE_MIN 165                       /* dragging below half of this folds the tree */
 #define TREE_MAX 400                       /* and never more than half the window */
 #define STATUS GetSystemMetrics(SM_CYMENU) /* same height as the menu bar */
+static const WORD g_keyIds[] = {ID_NEW, ID_OPEN, ID_SAVE, ID_SAVEAS, ID_CLOSETAB, ID_FIND, ID_REPLACE,
+                                ID_FINDNEXT, ID_FINDPREV, ID_GOTO, ID_TOGGLE, ID_GITPANEL, ID_SPLITEDIT,
+                                ID_PREVIEW, ID_TERMINAL, ID_NEWTERM, ID_RUN, ID_STOP,
+                                ID_QUICKOPEN, ID_SEARCH, ID_COMMENT, ID_WRAP};
+
 static HWND g_tree;
+#define PREVIEW_MIN 220
+static int g_showPreview;  /* chosen in the menu */
+static int g_previewShown; /* and the current file is Markdown */
+static int g_previewWidth; /* 0: half of the room, until dragged */
+static int g_dragPreview;
 static int g_treeWidth = 220, g_hasFolder, g_showTree = 1, g_drag;
 
 static HWND g_main;
+static HWND g_gitPanel, g_diffView;
+static int g_showGit;
 static HMENU g_menu;
 static int g_showMap = 1;
 static HWND g_term;
@@ -172,7 +257,11 @@ enum
 {
     ENC_UTF8,
     ENC_UTF8_BOM, /* kept if the file had one */
-    ENC_SJIS      /* code page 932 */
+    ENC_SJIS,     /* code page 932 */
+    ENC_EUCJP,    /* new ones go last: backups keep the number */
+    ENC_UTF16LE,
+    ENC_UTF16BE,
+    ENC_COUNT
 };
 static int g_enc;
 
@@ -185,7 +274,7 @@ static void Cloak(BOOL on)
 static void Error(const wchar_t *text)
 {
     Cloak(FALSE); /* a message must never be hidden during startup */
-    MessageBoxW(g_main, text, L"PromEditor", MB_ICONERROR);
+    Dialog_Box(g_main, text, L"PromEditor", MB_ICONERROR);
 }
 
 /* needs saving */
@@ -242,65 +331,44 @@ static char *ReadWhole(const wchar_t *path, DWORD *len)
     return data;
 }
 
-/* file bytes to UTF-8. Returns 0 if neither UTF-8 nor Shift_JIS; *out is free()d by the caller.
- *inexact: saving as Shift_JIS would not give back the same bytes */
-static int Decode(const char *data, size_t size, char **out, size_t *len, int *enc, int *inexact)
+static UINT CodePage(int enc) /* 0 means UTF-8 */
 {
-    int bom = size >= 3 && !memcmp(data, "\xEF\xBB\xBF", 3);
-    const char *src = data + (bom ? 3 : 0);
-    int n = (int)(size - (bom ? 3 : 0)), wn, i, backn;
-    wchar_t *wide;
-    char *back;
-
-    *inexact = 0;
-    if (memchr(src, '\0', n))
-        return 0;
-    if (!n || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, n, NULL, 0))
-    {
-        if ((*out = (char *)malloc((size_t)n + 1)) == NULL)
-            return 0;
-        memcpy(*out, src, n);
-        (*out)[n] = '\0';
-        *len = n;
-        *enc = bom ? ENC_UTF8_BOM : ENC_UTF8;
-        return 1;
-    }
-    if (bom || (wn = MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, src, n, NULL, 0)) <= 0 ||
-        (wide = (wchar_t *)malloc(wn * sizeof(wchar_t))) == NULL)
-        return 0;
-    MultiByteToWideChar(932, MB_ERR_INVALID_CHARS, src, n, wide, wn);
-    /* Windows turns some unused bytes into these instead of failing */
-    for (i = 0; i < wn; i++)
-        if (wide[i] == 0x80 || (wide[i] >= 0xF8F0 && wide[i] <= 0xF8F3))
-        {
-            free(wide);
-            return 0;
-        }
-    backn = WideCharToMultiByte(932, 0, wide, wn, NULL, 0, NULL, NULL);
-    back = (char *)malloc((size_t)backn + 1);
-    if (back)
-        WideCharToMultiByte(932, 0, wide, wn, back, backn, NULL, NULL);
-    *inexact = !back || backn != n || memcmp(back, src, n);
-    free(back);
-    *len = WideCharToMultiByte(CP_UTF8, 0, wide, wn, NULL, 0, NULL, NULL);
-    if ((*out = (char *)malloc(*len + 1)) != NULL)
-    {
-        WideCharToMultiByte(CP_UTF8, 0, wide, wn, *out, (int)*len, NULL, NULL);
-        (*out)[*len] = '\0';
-        *enc = ENC_SJIS;
-    }
-    free(wide);
-    return *out != NULL;
+    return enc == ENC_SJIS ? 932 : enc == ENC_EUCJP ? 20932
+                               : enc == ENC_UTF16LE ? 1200
+                               : enc == ENC_UTF16BE ? 1201
+                                                    : 0;
 }
 
-/* UTF-8 to file bytes: 1 = done, 0 = a character is not in Shift_JIS, -1 = no memory */
+/* only full-width pairs and half-width kana, with some kana: Shift_JIS text does not pass */
+static int LooksEucJp(const unsigned char *s, int n)
+{
+    int i = 0, kana = 0;
+    while (i < n)
+    {
+        if (s[i] < 0x80)
+            i++;
+        else if (i + 1 < n && s[i] == 0x8E && s[i + 1] >= 0xA1 && s[i + 1] <= 0xDF)
+            i += 2;
+        else if (i + 1 < n && s[i] >= 0xA1 && s[i] <= 0xFE && s[i + 1] >= 0xA1 && s[i + 1] <= 0xFE)
+        {
+            kana |= s[i] == 0xA4 || s[i] == 0xA5;
+            i += 2;
+        }
+        else
+            return 0;
+    }
+    return kana;
+}
+
+/* UTF-8 to file bytes: 1 = done, 0 = a character is not in the encoding, -1 = no memory */
 static int Encode(const char *text, size_t len, int enc, char **out, size_t *size)
 {
-    int wn, n = 0, bom = enc == ENC_UTF8_BOM ? 3 : 0;
+    UINT cp = CodePage(enc);
+    int wn, n, i, bom = enc == ENC_UTF8_BOM ? 3 : 0;
     BOOL missing = FALSE;
     wchar_t *wide;
 
-    if (enc != ENC_SJIS || !len)
+    if (!cp)
     {
         *size = len + bom;
         if ((*out = (char *)malloc(*size + 1)) == NULL)
@@ -309,25 +377,129 @@ static int Encode(const char *text, size_t len, int enc, char **out, size_t *siz
         memcpy(*out + bom, text, len);
         return 1;
     }
-    wn = MultiByteToWideChar(CP_UTF8, 0, text, (int)len, NULL, 0);
-    if ((wide = (wchar_t *)malloc(wn * sizeof(wchar_t))) == NULL)
+    wn = len ? MultiByteToWideChar(CP_UTF8, 0, text, (int)len, NULL, 0) : 0;
+    if ((wide = (wchar_t *)malloc((wn + 1) * sizeof(wchar_t))) == NULL)
         return -1;
-    MultiByteToWideChar(CP_UTF8, 0, text, (int)len, wide, wn);
-    n = WideCharToMultiByte(932, WC_NO_BEST_FIT_CHARS, wide, wn, NULL, 0, NULL, &missing);
+    if (wn)
+        MultiByteToWideChar(CP_UTF8, 0, text, (int)len, wide + 1, wn);
+    if (cp == 1200 || cp == 1201) /* always written with a byte order mark */
+    {
+        wide[0] = 0xFEFF;
+        if (cp == 1201)
+            for (i = 0; i <= wn; i++)
+                wide[i] = (wchar_t)((wide[i] >> 8) | (wide[i] << 8));
+        *size = (size_t)(wn + 1) * sizeof(wchar_t);
+        *out = (char *)wide;
+        return 1;
+    }
+    n = wn ? WideCharToMultiByte(cp, WC_NO_BEST_FIT_CHARS, wide + 1, wn, NULL, 0, NULL, &missing) : 0;
     *out = missing ? NULL : (char *)malloc((size_t)n + 1);
-    if (*out)
-        WideCharToMultiByte(932, WC_NO_BEST_FIT_CHARS, wide, wn, *out, n, NULL, NULL);
+    if (*out && wn)
+        WideCharToMultiByte(cp, WC_NO_BEST_FIT_CHARS, wide + 1, wn, *out, n, NULL, NULL);
     *size = n;
     free(wide);
     return missing ? 0 : *out ? 1
                               : -1;
 }
 
+/* file bytes to UTF-8, as the encoding `want`, or guessed if want < 0. Returns 0 if it does
+ not fit; *out is free()d by the caller. *inexact: saving would not give back the same bytes */
+static int Decode(const char *data, size_t size, int want, char **out, size_t *len, int *enc, int *inexact)
+{
+    const unsigned char *u = (const unsigned char *)data;
+    int bom = size >= 3 && !memcmp(data, "\xEF\xBB\xBF", 3);
+    int le = size >= 2 && u[0] == 0xFF && u[1] == 0xFE, be = size >= 2 && u[0] == 0xFE && u[1] == 0xFF;
+    const char *src;
+    int n, wn, i, found = want;
+    UINT cp;
+    wchar_t *wide;
+
+    *inexact = 0;
+    if (found < 0 && (le || be))
+        found = le ? ENC_UTF16LE : ENC_UTF16BE;
+    if (found == ENC_UTF16LE || found == ENC_UTF16BE)
+    {
+        int skip = (found == ENC_UTF16LE ? le : be) ? 2 : 0;
+        if ((size - skip) % 2)
+            return 0;
+        wn = (int)((size - skip) / 2);
+        if ((wide = (wchar_t *)malloc((wn + 1) * sizeof(wchar_t))) == NULL)
+            return 0;
+        memcpy(wide, data + skip, (size_t)wn * 2);
+        for (i = 0; i < wn; i++)
+        {
+            if (found == ENC_UTF16BE)
+                wide[i] = (wchar_t)((wide[i] >> 8) | (wide[i] << 8));
+            if (!wide[i])
+            {
+                free(wide);
+                return 0;
+            }
+        }
+    }
+    else
+    {
+        src = data + (bom ? 3 : 0);
+        n = (int)(size - (bom ? 3 : 0));
+        if (memchr(src, '\0', n))
+            return 0;
+        if (found < 0 || found == ENC_UTF8 || found == ENC_UTF8_BOM)
+        {
+            if (!n || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, n, NULL, 0))
+            {
+                if ((*out = (char *)malloc((size_t)n + 1)) == NULL)
+                    return 0;
+                memcpy(*out, src, n);
+                (*out)[n] = '\0';
+                *len = n;
+                *enc = bom ? ENC_UTF8_BOM : ENC_UTF8;
+                return 1;
+            }
+            if (found >= 0 || bom)
+                return 0;
+            found = LooksEucJp((const unsigned char *)src, n) ? ENC_EUCJP : ENC_SJIS;
+        }
+        cp = CodePage(found);
+        src = data, n = (int)size;
+        wn = n ? MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, src, n, NULL, 0) : 0;
+        if ((n && wn <= 0) || (wide = (wchar_t *)malloc((wn + 1) * sizeof(wchar_t))) == NULL)
+            return 0;
+        if (wn)
+            MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, src, n, wide, wn);
+        /* Windows turns some unused bytes into these instead of failing */
+        for (i = 0; i < wn; i++)
+            if (wide[i] == 0x80 || (wide[i] >= 0xF8F0 && wide[i] <= 0xF8F3))
+            {
+                free(wide);
+                return 0;
+            }
+    }
+    *len = wn ? WideCharToMultiByte(CP_UTF8, 0, wide, wn, NULL, 0, NULL, NULL) : 0;
+    if ((*out = (char *)malloc(*len + 1)) != NULL)
+    {
+        if (wn)
+            WideCharToMultiByte(CP_UTF8, 0, wide, wn, *out, (int)*len, NULL, NULL);
+        (*out)[*len] = '\0';
+        *enc = found;
+        if (CodePage(found) == 932 || CodePage(found) == 20932)
+        {
+            char *back = NULL;
+            size_t backn = 0;
+            *inexact = Encode(*out, *len, found, &back, &backn) != 1 || backn != size || memcmp(back, data, size);
+            free(back);
+        }
+    }
+    free(wide);
+    return *out != NULL;
+}
+
 static void UpdateTitle(void)
 {
     wchar_t title[MAX_PATH + 32];
     wchar_t dir[MAX_PATH];
-    const wchar_t *name = L"無題", *folder = L"";
+    const wchar_t *name = Tabs_Page() == PAGE_WELCOME ? L"ようこそ" : Tabs_Page() ? L"設定"
+                                                                                  : L"無題",
+                  *folder = L"";
     wchar_t *slash;
 
     wcscpy_s(dir, MAX_PATH, g_path);
@@ -344,7 +516,13 @@ static void UpdateTitle(void)
     SetWindowTextW(g_main, title);
     Tabs_Update(g_path, g_enc, Dirty() != 0);
     Minimap_Update(); /* the colors may have changed */
-    CheckMenuRadioItem(g_menu, ID_ENC_UTF8, ID_ENC_SJIS, g_enc == ENC_SJIS ? ID_ENC_SJIS : ID_ENC_UTF8, MF_BYCOMMAND);
+    {
+        int i, lf = Sci(SCI_GETEOLMODE, 0, 0) == SC_EOL_LF;
+        for (i = 0; i < ENC_COUNT; i++)
+            CheckMenuItem(g_menu, ID_SAVE_ENC + i, i == g_enc ? MF_CHECKED : MF_UNCHECKED);
+        CheckMenuItem(g_menu, ID_EOL_CRLF, lf ? MF_UNCHECKED : MF_CHECKED);
+        CheckMenuItem(g_menu, ID_EOL_LF, lf ? MF_CHECKED : MF_UNCHECKED);
+    }
     Caption_Redraw(g_main);
 }
 
@@ -419,10 +597,10 @@ static int LoadDocument(const wchar_t *path)
     data[read] = '\0';
     stamp.hash = Hash(HASH_START, data, read);
 
-    if (!Decode(data, read, &text, &len, &enc, &inexact))
+    if (!Decode(data, read, -1, &text, &len, &enc, &inexact))
     {
         free(data);
-        Error(L"UTF-8とShift_JIS以外のファイル(UTF-16やバイナリなど)には、まだ対応していません。");
+        Error(L"文字コードを判別できません(バイナリなど)。");
         return 0;
     }
     free(data);
@@ -440,7 +618,7 @@ static int LoadDocument(const wchar_t *path)
     if (inexact)
     {
         Cloak(FALSE);
-        MessageBoxW(g_main, L"このファイルには、保存すると内部の番号が変わる文字があります(見た目は同じです)。", L"PromEditor", MB_ICONINFORMATION);
+        Dialog_Box(g_main, L"このファイルには、保存すると内部の番号が変わる文字があります(見た目は同じです)。", L"PromEditor", MB_ICONINFORMATION);
     }
     return 1;
 }
@@ -533,7 +711,7 @@ static int Save(int saveAs)
     ULONGLONG hash;
     int old;
 
-    if (Image_IsImage(g_path))
+    if (Tabs_Page() || Image_IsImage(g_path))
         return 1; /* view only: nothing to save */
     wcscpy_s(path, MAX_PATH, g_path);
     if ((saveAs || !path[0]) && !AskPath(path, 1))
@@ -554,12 +732,12 @@ static int Save(int saveAs)
         char *data = ReadWhole(path, &len);
         int changed = data && Hash(HASH_START, data, len) != Tabs_Get(Tabs_Current())->disk.hash;
         free(data);
-        if (changed && MessageBoxW(g_main, L"このファイルは他のプログラムで変更されています。上書きしますか?",
-                                   L"PromEditor", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        if (changed && Dialog_Box(g_main, L"このファイルは他のプログラムで変更されています。上書きしますか?",
+                                  L"PromEditor", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
             return 0;
     }
     old = g_enc;
-    if (g_enc == ENC_SJIS)
+    if (g_enc == ENC_SJIS || g_enc == ENC_EUCJP)
     {
         char *data = NULL;
         size_t size;
@@ -567,13 +745,14 @@ static int Save(int saveAs)
         free(data);
         if (!fits)
         {
-            if (MessageBoxW(g_main, L"Shift_JISで表せない文字(絵文字など)があります。\n\nOK: UTF-8で保存する\nキャンセル: 保存を中止する",
-                            L"PromEditor", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
+            if (Dialog_Box(g_main, L"選んだ文字コードで表せない文字(絵文字など)があります。\n\nOK: UTF-8で保存する\nキャンセル: 保存を中止する",
+                           L"PromEditor", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
                 return 0;
             g_enc = ENC_UTF8;
         }
     }
-    TrimLineEnds(path);
+    if (Settings_Get()->trimOnSave)
+        TrimLineEnds(path);
     if (!WriteDocument(path, &hash))
     {
         g_enc = old;
@@ -591,13 +770,14 @@ static int Save(int saveAs)
     Sci(SCI_SETSAVEPOINT, 0, 0);
     UpdateTitle();
     Backup_Sync(); /* drop the copy now */
+    SyncOther();
     return 1;
 }
 
 /* save if needed, then run the current file */
 static void RunCurrent(void)
 {
-    if (!Run_Can(g_path) || Run_IsRunning(g_path))
+    if (Tabs_Page() || !Run_Can(g_path) || Run_IsRunning(g_path))
         return;
     if ((!g_path[0] || Dirty() ||
          GetFileAttributesW(g_path) == INVALID_FILE_ATTRIBUTES) &&
@@ -626,15 +806,15 @@ static int ConfirmDiscard(void)
     int answer;
     if (!Dirty())
         return 1;
-    answer = MessageBoxW(g_main, L"変更を保存しますか?", L"PromEditor",
-                         MB_YESNOCANCEL | MB_ICONWARNING);
+    answer = Dialog_Box(g_main, L"変更を保存しますか?", L"PromEditor",
+                        MB_YESNOCANCEL | MB_ICONWARNING);
     if (answer == IDYES)
         return Save(0);
     return answer == IDNO;
 }
 
 /* replace the text with the new file content; Ctrl+Z brings the old text back */
-static void Reload(const char *data, DWORD size)
+static void Reload(const char *data, DWORD size, int want)
 {
     Tab *t = Tabs_Edit(Tabs_Current());
     char *text, *lf;
@@ -643,11 +823,25 @@ static void Reload(const char *data, DWORD size)
     sptr_t pos = Sci(SCI_GETCURRENTPOS, 0, 0), top = Sci(SCI_GETFIRSTVISIBLELINE, 0, 0);
     sptr_t line = Sci(SCI_LINEFROMPOSITION, pos, 0), column = Sci(SCI_GETCOLUMN, pos, 0);
 
-    if (!Decode(data, size, &text, &len, &enc, &inexact))
+    int ok = Decode(data, size, want, &text, &len, &enc, &inexact);
+
+    /* keep the legacy encoding the person chose over the guess */
+    if (ok && want < 0 && (enc == ENC_SJIS || enc == ENC_EUCJP) && (g_enc == ENC_SJIS || g_enc == ENC_EUCJP) && enc != g_enc)
+    {
+        char *other;
+        size_t n;
+        int e, x;
+        if (Decode(data, size, g_enc, &other, &n, &e, &x))
+        {
+            free(text);
+            text = other, len = n, enc = e, inexact = x;
+        }
+    }
+    if (!ok)
     {
         t->unsynced = UNSYNCED_KEPT;
         UpdateTitle();
-        Error(L"ファイルがUTF-8でもShift_JISでもない内容に変わったため、読み直しませんでした。");
+        Error(L"この文字コードでは読み込めないため、読み直しませんでした。");
         return;
     }
     lf = strchr(text, '\n');
@@ -719,16 +913,16 @@ static void CheckDisk(void)
     else if (!Dirty())
     {
         t->disk = now;
-        Reload(data, len);
+        Reload(data, len, -1);
     }
     else if (GetForegroundWindow() == g_main) /* never ask from the background */
     {
         t->disk = now; /* ask once per change */
-        if (MessageBoxW(g_main,
-                        L"このファイルは他のプログラムで変更されました。\n\n"
-                        L"はい: ディスクの内容を読み込む(Ctrl+Zで戻せます)\nいいえ: 編集中の内容を残す",
-                        L"PromEditor", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES)
-            Reload(data, len);
+        if (Dialog_Box(g_main,
+                       L"このファイルは他のプログラムで変更されました。\n\n"
+                       L"はい: ディスクの内容を読み込む(Ctrl+Zで戻せます)\nいいえ: 編集中の内容を残す",
+                       L"PromEditor", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES)
+            Reload(data, len, -1);
         else
         {
             t->unsynced = UNSYNCED_KEPT;
@@ -741,18 +935,95 @@ static void CheckDisk(void)
 }
 
 /* Show another tab and load its file settings */
+static int TabOfDoc(sptr_t doc)
+{
+    int i;
+    for (i = 0; i < Tabs_Count(); i++)
+        if (Tabs_Get(i)->doc == doc)
+            return i;
+    return -1;
+}
+
+static void Unsplit(void)
+{
+    g_split = g_side = 0;
+    SendMessageW(g_other, SCI_SETDOCPOINTER, 0, 0);
+    Tabs_Merge();
+    Tabs_SetSplit(0, 0, 0);
+    Layout();
+}
+
+/* the other view keeps its own document and needs the colors for it */
+static void SyncOther(void)
+{
+    int i, bit;
+    if (!g_split)
+        return;
+    bit = 1 << !g_side;
+    i = TabOfDoc(SendMessageW(g_other, SCI_GETDOCPOINTER, 0, 0));
+    if (i < 0 || !(Tabs_Get(i)->groups & bit)) /* its tab was closed */
+    {
+        for (i = 0; i < Tabs_Count() && !(Tabs_Get(i)->groups & bit); i++)
+            ;
+        if (i == Tabs_Count())
+        {
+            Unsplit();
+            return;
+        }
+        SendMessageW(g_other, SCI_SETDOCPOINTER, 0, Tabs_Get(i)->doc);
+    }
+    Lang_Apply(g_other, g_create, Tabs_Get(i)->path);
+    Tabs_SetSplit(1, g_side, Tabs_Get(i)->doc);
+}
+
+static int WantsPreview(void)
+{
+    return g_showPreview && !DiffView_Path()[0] && Preview_IsMarkdown(g_path);
+}
+
+static void CloseDiff(void)
+{
+    if (!DiffView_Path()[0])
+        return;
+    DiffView_Close();
+    Layout();
+    SetFocus(g_edit);
+}
+
+static void OpenDiff(const wchar_t *path)
+{
+    Goto_Close();
+    Find_Close();
+    DiffView_Open(path);
+    Layout();
+    DiffView_Focus();
+}
+
+/* the change bars of the current file; edited: its text changed */
+static void UpdateChanges(int edited)
+{
+    if (!Image_IsImage(g_path))
+        Changes_Update(g_edit, g_path, (int)CodePage(g_enc), edited);
+}
+
 static void SwitchTab(int index)
 {
     const Tab *t;
     Goto_Close(); /* it belongs to the old document */
+    DiffView_Close();
     Tabs_Select(index);
+    if (Tabs_Page())
+        Find_Close();
     t = Tabs_Get(Tabs_Current());
     wcscpy_s(g_path, MAX_PATH, t->path);
     g_enc = t->bom;
+    if (t->page && g_split)
+        Unsplit(); /* pages take the whole width */
     /* these belong to the document, so set them again */
     Sci(SCI_SETCODEPAGE, SC_CP_UTF8, 0);
-    Sci(SCI_SETTABWIDTH, 4, 0);
     AutoEdit_Init(g_edit);
+    Sci(SCI_SETTABWIDTH, Settings_Get()->tabWidth, 0);
+    Sci(SCI_SETINDENT, Settings_Get()->tabWidth, 0);
     g_lang = Lang_Apply(g_edit, g_create, g_path);
     UpdateTitle();
     if (Image_IsImage(g_path))
@@ -760,6 +1031,8 @@ static void SwitchTab(int index)
     Layout();
     MarkCaretLine(GetFocus() == g_edit);
     HighlightBrace();
+    SyncOther();
+    UpdateChanges(1);
     PostMessageW(g_main, WM_APP_DISK, 0, 0);
 }
 
@@ -776,16 +1049,51 @@ static int NewTab(void)
     return 1;
 }
 
+static void OpenSettings(void)
+{
+    int i;
+    for (i = 0; i < Tabs_Count() && Tabs_Get(i)->page != PAGE_SETTINGS; i++)
+        ;
+    if (i < Tabs_Count())
+    {
+        SwitchTab(i);
+        return;
+    }
+    i = Tabs_Add();
+    if (i < 0)
+    {
+        Error(L"これ以上タブを開けません。");
+        return;
+    }
+    Tabs_Edit(i)->page = PAGE_SETTINGS;
+    SwitchTab(i);
+    Sci(SCI_SETREADONLY, 1, 0);
+}
+
+/* at startup the welcome page is only for when there is nothing else */
+static void DropWelcome(void)
+{
+    int i;
+    for (i = 0; i < Tabs_Count() && Tabs_Get(i)->page != PAGE_WELCOME; i++)
+        ;
+    if (i == Tabs_Count() || Tabs_Count() < 2)
+        return;
+    if (i == Tabs_Current())
+        SwitchTab(Tabs_Next(i));
+    Tabs_Remove(i);
+}
+
 static void OpenInTab(const wchar_t *path)
 {
     int i = Tabs_Find(path), previous = Tabs_Current(), reuse;
+    CloseDiff();
     if (i >= 0)
     {
         SwitchTab(i);
         return;
     }
     /* an untouched empty tab is reused */
-    reuse = !g_path[0] && !Dirty() && !Sci(SCI_GETLENGTH, 0, 0);
+    reuse = !Tabs_Page() && !g_path[0] && !Dirty() && !Sci(SCI_GETLENGTH, 0, 0);
     if (!reuse && !NewTab())
         return;
     if (!LoadDocument(path) && !reuse)
@@ -794,11 +1102,47 @@ static void OpenInTab(const wchar_t *path)
         SwitchTab(previous);
         Tabs_Remove(failed);
     }
+    SyncOther();
 }
 
+typedef struct
+{
+    sptr_t doc, anchor, caret, top, xoffset;
+} View;
+
+static View GetView(HWND w)
+{
+    View v;
+    v.doc = SendMessageW(w, SCI_GETDOCPOINTER, 0, 0);
+    v.anchor = SendMessageW(w, SCI_GETANCHOR, 0, 0);
+    v.caret = SendMessageW(w, SCI_GETCURRENTPOS, 0, 0);
+    v.top = SendMessageW(w, SCI_GETFIRSTVISIBLELINE, 0, 0);
+    v.xoffset = SendMessageW(w, SCI_GETXOFFSET, 0, 0);
+    return v;
+}
+
+static void Scroll(HWND w, View v)
+{
+    SendMessageW(w, SCI_SETSEL, v.anchor, v.caret);
+    SendMessageW(w, SCI_SETFIRSTVISIBLELINE, v.top, 0);
+    SendMessageW(w, SCI_SETXOFFSET, v.xoffset, 0);
+}
+
+/* closes a tab on the active side; the file stays open if the other side has it */
 static void CloseTab(int index)
 {
-    if (Tabs_Get(index)->modified)
+    int side = g_side, shared;
+    if (Tabs_Get(index)->page == PAGE_WELCOME && Tabs_Count() == 1)
+        return;
+    if (g_split && !(Tabs_Get(index)->groups & (1 << side)))
+    {
+        Tabs_Remove(index); /* on neither side: its file was deleted */
+        SyncOther();
+        Backup_Sync();
+        return;
+    }
+    shared = g_split && (Tabs_Get(index)->groups & (1 << !side));
+    if (!shared && Tabs_Get(index)->modified)
     {
         SwitchTab(index);
         if (!ConfirmDiscard())
@@ -806,15 +1150,36 @@ static void CloseTab(int index)
     }
     if (index == Tabs_Current())
     {
-        if (Tabs_Count() == 1)
+        int next = Tabs_Next(index);
+        if (next >= 0)
+            SwitchTab(next);
+        else if (g_split)
         {
-            if (!NewTab())
-                return;
+            /* the last tab of this side: the other side takes the whole width */
+            View theirs = GetView(g_other);
+            Unsplit();
+            SwitchTab(TabOfDoc(theirs.doc));
+            Scroll(g_edit, theirs);
+            if (!shared)
+                Tabs_Remove(index);
+            Backup_Sync();
+            return;
         }
         else
-            SwitchTab(index + 1 < Tabs_Count() ? index + 1 : index - 1);
+        {
+            g_path[0] = L'\0';
+            g_enc = 0;
+            Tabs_MakeWelcome();
+            SwitchTab(Tabs_Current());
+            Backup_Sync();
+            return;
+        }
     }
-    Tabs_Remove(index);
+    if (shared)
+        Tabs_Leave(index, side);
+    else
+        Tabs_Remove(index);
+    SyncOther();
     Backup_Sync();
 }
 
@@ -841,7 +1206,11 @@ static int FileOp(int op, const TreeFile *f)
         if (op == FILEOP_DELETED)
         {
             if (!t->modified)
+            {
+                if (g_split)
+                    Tabs_Leave(i, !g_side); /* gone from both sides */
                 CloseTab(i);
+            }
             continue;
         }
         if (Run_IsRunning(t->path))
@@ -879,6 +1248,131 @@ static int ConfirmAll(void)
     return 1;
 }
 
+static COLORREF Mix(float outside, float line, float inside, COLORREF a, COLORREF b, COLORREF c)
+{
+    return RAW_RGB(GetRValue(a) * outside + GetRValue(b) * line + GetRValue(c) * inside + 0.5f,
+                   GetGValue(a) * outside + GetGValue(b) * line + GetGValue(c) * inside + 0.5f,
+                   GetBValue(a) * outside + GetBValue(b) * line + GetBValue(c) * inside + 0.5f);
+}
+
+static float Cover(float v)
+{
+    return v < 0 ? 0 : v > 1 ? 1
+                             : v;
+}
+
+/* a rounded box with a 1px border; GDI's RoundRect has jagged corners */
+static void PaintPanel(HDC dc, RECT r, COLORREF top, COLORREF bottom)
+{
+    const COLORREF back = RGB(16, 18, 22);
+    COLORREF line = RGB(46, 50, 62);
+    HBRUSH brush = (HBRUSH)GetStockObject(DC_BRUSH);
+    RECT half = r;
+    int x, y;
+
+    if (r.right - r.left < 2 * PANEL_R || r.bottom - r.top < 2 * PANEL_R)
+        return;
+    /* the middle is covered by the child windows */
+    SetDCBrushColor(dc, top);
+    FillRect(dc, &r, brush);
+    half.top = (r.top + r.bottom) / 2;
+    SetDCBrushColor(dc, bottom);
+    FillRect(dc, &half, brush);
+    if (g_theme == THEME_MODERN)
+        line = top; /* no outlines: the black around sets the panels apart */
+    SetDCBrushColor(dc, line);
+    FrameRect(dc, &r, brush);
+    for (y = 0; y < PANEL_R; y++)
+        for (x = 0; x < PANEL_R; x++)
+        {
+            float dx = PANEL_R - x - 0.5f, dy = PANEL_R - y - 0.5f;
+            float d = sqrtf(dx * dx + dy * dy);
+            float all = Cover(PANEL_R - d + 0.5f), core = Cover(PANEL_R - 1 - d + 0.5f);
+            COLORREF c = Mix(1 - all, all - core, core, back, line, top);
+            SetPixelV(dc, r.left + x, r.top + y, c);
+            SetPixelV(dc, r.right - 1 - x, r.top + y, c);
+            c = Mix(1 - all, all - core, core, back, line, bottom);
+            SetPixelV(dc, r.left + x, r.bottom - 1 - y, c);
+            SetPixelV(dc, r.right - 1 - x, r.bottom - 1 - y, c);
+        }
+}
+
+static int GitLeft(void)
+{
+    return g_showTree ? TREE_PAD + g_treeWidth + SPLIT : TREE_PAD;
+}
+
+/* the right panel: tabs, search bars, editor, minimap and terminal */
+static RECT EditorPanel(void)
+{
+    RECT r;
+    GetClientRect(g_main, &r);
+    r.left = GitLeft() + (g_showGit ? GIT_W + SPLIT : 0);
+    r.top = CAPTION + PAD_TOP;
+    r.right -= TREE_PAD;
+    r.bottom -= STATUS + PAD_Y;
+    if (g_previewShown)
+    {
+        int room = r.right - r.left - SPLIT, max = room - 300;
+        int w = g_previewWidth ? g_previewWidth : room / 2;
+        w = w > max ? max : w;
+        w = w < PREVIEW_MIN ? PREVIEW_MIN : w;
+        w = w > room - PREVIEW_MIN ? room / 2 : w; /* a very narrow window */
+        r.right -= (w > 0 ? w : 0) + SPLIT;
+    }
+    return r;
+}
+
+/* right of the editor panel, up to the window's edge */
+static RECT PreviewPanel(void)
+{
+    RECT r = EditorPanel(), client;
+    GetClientRect(g_main, &client);
+    r.left = r.right + SPLIT;
+    r.right = client.right - TREE_PAD;
+    return r;
+}
+
+static int OnPreviewSplitter(int x, int y)
+{
+    RECT r = EditorPanel();
+    return g_previewShown && y >= r.top && y < r.bottom && x >= r.right && x < r.right + SPLIT;
+}
+
+/* returns at once; WM_APP_GIT follows if anything changed */
+static void UpdateGit(void)
+{
+    Git_Refresh(Tree_Folder());
+}
+
+/* a branch symbol and the name, at the left of the status bar */
+static void DrawBranch(HDC dc, int height, int right)
+{
+    const COLORREF color = RGB(170, 175, 186);
+    int y = height / 2;
+    RECT r = {38, 0, right, height};
+    HPEN pen;
+    HGDIOBJ oldPen, oldBrush;
+    if (!Git_Branch()[0])
+        return;
+    pen = CreatePen(PS_SOLID, 1, color);
+    oldPen = SelectObject(dc, pen);
+    oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    MoveToEx(dc, 23, y - 3, NULL); /* the trunk */
+    LineTo(dc, 23, y + 3);
+    MoveToEx(dc, 30, y - 2, NULL); /* the branch joining it */
+    LineTo(dc, 30, y);
+    LineTo(dc, 27, y + 3);
+    LineTo(dc, 23, y + 3);
+    Ellipse(dc, 21, y - 7, 26, y - 2);
+    Ellipse(dc, 21, y + 3, 26, y + 8);
+    Ellipse(dc, 28, y - 6, 33, y - 1);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+    DrawTextW(dc, Git_Branch(), -1, &r, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
 static void DrawStatus(HWND hwnd)
 {
     PAINTSTRUCT ps;
@@ -894,28 +1388,58 @@ static void DrawStatus(HWND hwnd)
     above = client;
     above.top = CAPTION;
     above.bottom -= STATUS;
-    SetDCBrushColor(screen, RGB(24, 26, 31));
+    SetDCBrushColor(screen, RGB(16, 18, 22));
     FillRect(screen, &above, (HBRUSH)GetStockObject(DC_BRUSH));
+    if (g_showTree)
+    {
+        RECT panel = {TREE_PAD, CAPTION + PAD_TOP, TREE_PAD + g_treeWidth, above.bottom - PAD_Y};
+        PaintPanel(screen, panel, RGB(24, 26, 31), RGB(24, 26, 31));
+    }
+    if (g_showGit)
+    {
+        RECT panel = {GitLeft(), CAPTION + PAD_TOP, GitLeft() + GIT_W, above.bottom - PAD_Y};
+        PaintPanel(screen, panel, RGB(24, 26, 31), RGB(24, 26, 31));
+    }
+    /* the colours that meet the top and bottom of the content */
+    PaintPanel(screen, EditorPanel(), RGB(31, 34, 41), g_showTerm ? RAW_RGB(25, 28, 33) : Theme_Color(RAW_RGB(18, 20, 24), 1));
+    if (g_previewShown)
+        PaintPanel(screen, PreviewPanel(), RGB(24, 26, 31), RGB(24, 26, 31));
+
+    if (g_split)
+    {
+        RECT line = {g_divider.left + GAP / 2, g_divider.top, g_divider.left + GAP / 2 + 1, g_divider.bottom};
+        SetDCBrushColor(screen, RGB(24, 26, 31));
+        FillRect(screen, &g_divider, (HBRUSH)GetStockObject(DC_BRUSH));
+        SetDCBrushColor(screen, RGB(46, 50, 62));
+        FillRect(screen, &line, (HBRUSH)GetStockObject(DC_BRUSH));
+    }
 
     SetRect(&r, 0, 0, client.right, STATUS);
     dc = CreateCompatibleDC(screen);
     bmp = CreateCompatibleBitmap(screen, r.right, r.bottom);
     oldBmp = SelectObject(dc, bmp);
-    SetDCBrushColor(dc, RGB(24, 26, 31));
+    SetDCBrushColor(dc, g_theme == THEME_MODERN ? RGB(16, 18, 22) : RGB(24, 26, 31));
     FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+    if (g_theme != THEME_MODERN)
     {
         RECT accent = {0, 0, 10, r.bottom};
         SetDCBrushColor(dc, RGB(0x82, 0xaf, 0x3c));
         FillRect(dc, &accent, (HBRUSH)GetStockObject(DC_BRUSH));
     }
-    swprintf_s(text, ARRAYSIZE(text), L"行 %d、列 %d      %s      %s      %s",
-               (int)Sci(SCI_LINEFROMPOSITION, pos, 0) + 1, (int)Sci(SCI_GETCOLUMN, pos, 0) + 1,
-               g_enc == ENC_SJIS ? L"Shift_JIS" : g_enc ? L"UTF-8 (BOM)"
-                                                        : L"UTF-8",
-               Sci(SCI_GETEOLMODE, 0, 0) == SC_EOL_LF ? L"LF" : L"CRLF", g_lang);
+    text[0] = L'\0';
+    if (!Tabs_Page())
+        swprintf_s(text, ARRAYSIZE(text), L"行 %d、列 %d      %s      %s      %s",
+                   (int)Sci(SCI_LINEFROMPOSITION, pos, 0) + 1, (int)Sci(SCI_GETCOLUMN, pos, 0) + 1,
+                   g_enc == ENC_SJIS ? L"Shift_JIS" : g_enc == ENC_EUCJP ? L"EUC-JP"
+                                                  : g_enc == ENC_UTF16LE ? L"UTF-16 LE"
+                                                  : g_enc == ENC_UTF16BE ? L"UTF-16 BE"
+                                                  : g_enc                ? L"UTF-8 (BOM)"
+                                                                         : L"UTF-8",
+                   Sci(SCI_GETEOLMODE, 0, 0) == SC_EOL_LF ? L"LF" : L"CRLF", g_lang);
     oldFont = SelectObject(dc, Ui_Font());
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(170, 175, 186));
+    DrawBranch(dc, r.bottom, r.right / 3);
     r.right -= 14;
     if (Image_IsImage(g_path))
         Image_Info(text, ARRAYSIZE(text));
@@ -928,12 +1452,41 @@ static void DrawStatus(HWND hwnd)
     EndPaint(hwnd, &ps);
 }
 
+/* while a diff is shown it takes the place of the tabs and the editor */
+static void LayoutDiff(int left, int top, int right, int bottom)
+{
+    int v;
+    Tabs_Move(0, left, top, 0);
+    Tabs_Move(1, left, top, 0);
+    SetRectEmpty(&g_divider);
+    if (g_showTerm)
+    {
+        int h = g_termHeight, max = bottom - top - 90;
+        h = h > max ? max : h;
+        h = h < 80 ? 80 : h;
+        bottom -= h;
+        MoveWindow(g_term, left, bottom, right - left, h, TRUE);
+    }
+    ShowWindow(g_term, g_showTerm ? SW_SHOW : SW_HIDE);
+    for (v = 0; v < 2; v++)
+        Minimap_Hide(v);
+    ShowWindow(g_edit, SW_HIDE);
+    ShowWindow(g_other, SW_HIDE);
+    Image_Hide();
+    Welcome_Hide();
+    Settings_Hide();
+    DiffView_Move(left, top, right - left, bottom - top);
+    Caption_SetPanels(g_showTree, g_showTerm, g_showGit);
+    RedrawWindow(g_main, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+}
+
 static void Layout(void)
 {
     RECT r;
-    int left = 0, top, width;
+    int left, top, width, colX[2], colW[2], v;
     GetClientRect(g_main, &r);
     r.bottom -= STATUS;
+    g_previewShown = WantsPreview(); /* EditorPanel() depends on it */
     if (g_showTree)
     {
         int max = r.right / 2 < TREE_MAX ? r.right / 2 : TREE_MAX;
@@ -941,21 +1494,68 @@ static void Layout(void)
             g_treeWidth = max;
         if (g_treeWidth < TREE_MIN)
             g_treeWidth = TREE_MIN;
-        MoveWindow(g_tree, 0, CAPTION + TABS_H, g_treeWidth + GetSystemMetrics(SM_CXVSCROLL), r.bottom - CAPTION - TABS_H, TRUE);
-        SetWindowRgn(g_tree, CreateRectRgn(0, 0, g_treeWidth, r.bottom - CAPTION - TABS_H), FALSE);
+        {
+            int x = TREE_PAD + TREE_INSET, w = g_treeWidth - 2 * TREE_INSET;
+            int y = CAPTION + PAD_TOP + TREE_INSET + TREE_HEAD_H;
+            int h = r.bottom - PAD_Y - TREE_INSET - y - ACCOUNT_H;
+            Account_Move(1, x, y + h, w);
+            /* the scroll bar is pushed out of the visible region */
+            MoveWindow(g_tree, x, y, w + GetSystemMetrics(SM_CXVSCROLL), h, TRUE);
+            SetWindowRgn(g_tree, CreateRectRgn(0, 0, w, h), FALSE);
+        }
         InvalidateRect(g_tree, NULL, FALSE);
-        left = g_treeWidth + SPLIT;
     }
     else
-    {
-        left = SPLIT; /* keep an edge to drag the tree back out */
-    }
+        Account_Move(0, 0, 0, 0);
     EnableMenuItem(g_menu, ID_CLOSEFOLDER, g_hasFolder ? MF_ENABLED : MF_GRAYED);
-    Tree_MoveHeader(g_showTree, CAPTION, g_treeWidth);
+    Tree_MoveHeader(g_showTree, TREE_PAD + TREE_INSET, CAPTION + PAD_TOP + TREE_INSET,
+                    g_treeWidth - 2 * TREE_INSET);
     ShowWindow(g_tree, g_showTree && !Tree_Closed() ? SW_SHOW : SW_HIDE);
-    Tabs_Move(left, CAPTION, r.right - left);
-    Find_Move(left, CAPTION + TABS_H, r.right - left);
-    top = CAPTION + TABS_H + Find_Height();
+    if (g_showGit)
+        MoveWindow(g_gitPanel, GitLeft() + TREE_INSET, CAPTION + PAD_TOP + TREE_INSET, GIT_W - 2 * TREE_INSET,
+                   r.bottom - PAD_Y - 2 * TREE_INSET - CAPTION - PAD_TOP, TRUE);
+    ShowWindow(g_gitPanel, g_showGit ? SW_SHOW : SW_HIDE);
+    {
+        /* inside the border; when the tree is hidden the gap stays for dragging it out */
+        RECT panel = EditorPanel();
+        left = panel.left + 1;
+        top = panel.top + PANEL_TOP;
+        r.right = panel.right - 1;
+        r.bottom = panel.bottom - PANEL_CAP;
+    }
+    if (g_previewShown)
+    {
+        RECT p = PreviewPanel();
+        InflateRect(&p, -TREE_INSET, -TREE_INSET);
+        Preview_Move(p.left, p.top, p.right - p.left, p.bottom - p.top);
+        Preview_Changed(g_edit);
+    }
+    else
+        Preview_Move(0, 0, 0, 0);
+    if (DiffView_Path()[0])
+    {
+        LayoutDiff(left, top, r.right, r.bottom);
+        return;
+    }
+    {
+        /* the columns of the two sides, each with its own tabs */
+        int total = r.right - left, a = total, min = total / 4;
+        if (g_split)
+        {
+            a = (total - GAP) * g_ratio / 1000;
+            a = a < min ? min : a > total - GAP - min ? total - GAP - min
+                                                      : a;
+        }
+        colX[0] = left;
+        colW[0] = a;
+        colX[1] = left + a + GAP;
+        colW[1] = g_split ? total - a - GAP : 0;
+        Tabs_Move(0, left + TABS_INSET, top, a - (g_split ? TABS_INSET : 2 * TABS_INSET));
+        Tabs_Move(1, colX[1], top, g_split ? colW[1] - TABS_INSET : 0);
+        SetRect(&g_divider, left + a, top - PANEL_TOP, left + a + (g_split ? GAP : 0), r.bottom);
+    }
+    Find_Move(left, top + TABS_H, r.right - left);
+    top += TABS_H + Find_Height();
     Goto_Move(left, top, r.right - left);
     top += Goto_Height();
     width = r.right - left;
@@ -969,38 +1569,74 @@ static void Layout(void)
         MoveWindow(g_term, left, r.bottom, width, h, TRUE);
     }
     ShowWindow(g_term, g_showTerm ? SW_SHOW : SW_HIDE);
-    /* the minimap needs a text file and enough room */
-    if (g_showMap && !Image_IsImage(g_path) && width >= 400)
+    /* view 0 is g_edit, on the active side; view 1 is the other one */
+    for (v = 0; v < 2; v++)
     {
-        width -= MINIMAP_W;
-        Minimap_Show(left + width, top, r.bottom - top);
+        HWND view = v ? g_other : g_edit;
+        int col = v ? !g_side : g_side, x = colX[col], w = colW[col];
+        if (v && !g_split)
+        {
+            ShowWindow(g_other, SW_HIDE);
+            Minimap_Hide(1);
+            break;
+        }
+        /* the minimap needs a text file and enough room */
+        if (g_showMap && (v || (!Image_IsImage(g_path) && !Tabs_Page())) && w >= (g_split ? 300 : 400))
+        {
+            w -= MINIMAP_W;
+            Minimap_Show(v, x + w, top, r.bottom - top);
+        }
+        else
+            Minimap_Hide(v);
+        MoveWindow(view, x, top, w, r.bottom - top, TRUE);
+        if (v)
+            ShowWindow(g_other, SW_SHOW);
     }
-    else
-        Minimap_Hide();
-    MoveWindow(g_edit, left, top, width, r.bottom - top, TRUE);
-    if (Image_IsImage(g_path))
+    left = colX[g_side];
+    r.right = left + colW[g_side];
+    if (Tabs_Page() != PAGE_SETTINGS)
+        Settings_Hide();
+    if (Tabs_Page())
+    {
+        if (Tabs_Page() == PAGE_SETTINGS)
+        {
+            Settings_Get()->minimap = g_showMap;
+            Settings_Show(left, top, r.right - left, r.bottom - top);
+            Welcome_Hide();
+        }
+        else
+            Welcome_Show(left, top, r.right - left, r.bottom - top);
+        ShowWindow(g_edit, SW_HIDE);
+        Image_Hide();
+    }
+    else if (Image_IsImage(g_path))
     {
         ShowWindow(g_edit, SW_HIDE);
+        Welcome_Hide();
         Image_Show(left, top, r.right - left, r.bottom - top);
     }
     else
     {
+        Welcome_Hide();
         Image_Hide();
         ShowWindow(g_edit, SW_SHOW);
     }
+    Caption_SetPanels(g_showTree, g_showTerm, g_showGit);
     /* erase and repaint now, or parts of the old layout stay on screen */
     RedrawWindow(g_main, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 static int OnSplitter(int x)
 {
-    int edge = g_showTree ? g_treeWidth : 0;
+    int edge = g_showTree ? TREE_PAD + g_treeWidth : 0;
     return x >= edge && x < edge + SPLIT;
 }
 
 static void DragTree(int x)
 {
-    int show = x >= TREE_MIN / 2;
+    int show;
+    x -= TREE_PAD; /* the width of the panel */
+    show = x >= TREE_MIN / 2;
     if (show)
         g_treeWidth = x;
     else if (!g_showTree)
@@ -1053,13 +1689,46 @@ static void AddTerminal(int split)
         Terminal_New(TerminalDir());
 }
 
+/* read the file again as another encoding; Ctrl+Z brings the old text back */
+static void ReopenAs(int enc)
+{
+    char *data;
+    DWORD len;
+
+    if (Tabs_Page() || Image_IsImage(g_path) || !g_path[0])
+        return;
+    if (Dirty() && Dialog_Box(g_main, L"保存していない変更を破棄して読み直しますか?", L"PromEditor",
+                              MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        return;
+    if ((data = ReadWhole(g_path, &len)) == NULL)
+    {
+        Error(L"読み込みに失敗しました。");
+        return;
+    }
+    Reload(data, len, enc);
+    GetStamp(g_path, &Tabs_Edit(Tabs_Current())->disk);
+    Tabs_Edit(Tabs_Current())->disk.hash = Hash(HASH_START, data, len);
+    free(data);
+    InvalidateRect(g_main, NULL, FALSE);
+}
+
+static void SetEol(int mode)
+{
+    if (Tabs_Page() || Image_IsImage(g_path))
+        return;
+    Sci(SCI_CONVERTEOLS, mode, 0);
+    Sci(SCI_SETEOLMODE, mode, 0);
+    UpdateTitle();
+    InvalidateRect(g_main, NULL, FALSE);
+}
+
 /* the encoding to save with from now on */
-static void SetEncoding(int sjis)
+static void SetEncoding(int enc)
 {
     Tab *t = Tabs_Edit(Tabs_Current());
-    if (Image_IsImage(g_path) || sjis == (g_enc == ENC_SJIS))
+    if (Tabs_Page() || Image_IsImage(g_path) || enc == g_enc)
         return;
-    g_enc = sjis ? ENC_SJIS : ENC_UTF8;
+    g_enc = enc;
     if (g_path[0] || Sci(SCI_GETLENGTH, 0, 0))
         t->unsynced = UNSYNCED_ENCODING;
     t->rev++; /* the backup stores it */
@@ -1067,10 +1736,208 @@ static void SetEncoding(int sjis)
     InvalidateRect(g_main, NULL, FALSE);
 }
 
+/* the other view was clicked: it becomes the active one */
+static void SwapSides(void)
+{
+    View mine = GetView(g_edit), theirs = GetView(g_other);
+    int i = TabOfDoc(theirs.doc);
+    if (i < 0)
+        return;
+    g_side = !g_side;
+    SendMessageW(g_other, SCI_SETDOCPOINTER, 0, mine.doc);
+    Tabs_SetSplit(1, g_side, mine.doc);
+    SwitchTab(i);
+    Layout(); /* the sides changed */
+    Scroll(g_edit, theirs);
+    Scroll(g_other, mine);
+}
+
+static void ToggleSplit(void)
+{
+    View v;
+    if (!g_split && (Tabs_Page() || Image_IsImage(g_path)))
+        return;
+    v = GetView(g_edit);
+    if (g_split)
+        Unsplit();
+    else
+    {
+        DropWelcome();        /* it is not shown in a split */
+        g_split = g_side = 1; /* the new side is on the right */
+        Tabs_Merge();
+        Tabs_Join(Tabs_Current(), 1);
+        SendMessageW(g_other, SCI_SETDOCPOINTER, 0, v.doc);
+        SyncOther();
+        Layout();
+        Scroll(g_other, v);
+    }
+    Scroll(g_edit, v);
+    SetFocus(g_edit);
+}
+
+static LRESULT CALLBACK OtherProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data)
+{
+    (void)id;
+    (void)data;
+    if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN)
+    {
+        SwapSides();
+        SetFocus(g_edit);
+        return SendMessageW(g_edit, msg, wp, lp); /* it is under the mouse now */
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+/* set again every color that a window keeps */
+static void ApplyTheme(void)
+{
+    HWND first = g_edit;
+    g_theme = Settings_Get()->theme;
+    Theme_Set(g_theme);
+    Ui_InitDarkMode(Theme_Dark(0));
+    SetupEditor(g_lexilla);
+    g_edit = g_other;
+    SetupEditor(g_lexilla);
+    g_edit = first;
+    ApplyPrefs(g_other);
+    AutoEdit_Init(g_edit);
+    Tree_Retheme();
+    DiffView_Retheme();
+    Find_Retheme();
+    Preview_Retheme();
+    SyncOther();
+    UpdateChanges(1);
+    RedrawWindow(g_main, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+}
+
+/* Ctrl+/: comment out the selected lines, or bring them back */
+static void ToggleComment(void)
+{
+    char lexer[32] = "", head[256];
+    const char *open = NULL, *close = "";
+    const wchar_t *ext = wcsrchr(g_path, L'.');
+    sptr_t a = Sci(SCI_GETSELECTIONSTART, 0, 0), b = Sci(SCI_GETSELECTIONEND, 0, 0);
+    sptr_t first = Sci(SCI_LINEFROMPOSITION, a, 0), last = Sci(SCI_LINEFROMPOSITION, b, 0), i, pos, end;
+    sptr_t indent = -1;
+    int all = 1, style;
+    size_t n, m, k;
+
+    if (Sci(SCI_GETREADONLY, 0, 0))
+        return;
+    if (last > first && b == Sci(SCI_POSITIONFROMLINE, last, 0))
+        last--;
+    Sci(SCI_GETLEXERLANGUAGE, 0, (sptr_t)lexer);
+    style = (int)Sci(SCI_GETSTYLEAT, Sci(SCI_GETLINEINDENTPOSITION, first, 0), 0) & 0xff;
+    if (!strcmp(lexer, "cpp") || !strcmp(lexer, "rust") || !strcmp(lexer, "zig") || !strcmp(lexer, "json") ||
+        (!strcmp(lexer, "hypertext") && ((style >= 40 && style <= 53) || style == 104 || (style >= 118 && style <= 127))) ||
+        (ext && (!_wcsicmp(ext, L".scss") || !_wcsicmp(ext, L".less"))))
+        open = "//";
+    else if (ext && (!_wcsicmp(ext, L".ini") || !_wcsicmp(ext, L".cfg")))
+        open = ";";
+    else if (!strcmp(lexer, "asm"))
+        open = ";";
+    else if (!strcmp(lexer, "lua") || !strcmp(lexer, "sql") || !strcmp(lexer, "haskell"))
+        open = "--";
+    else if (!strcmp(lexer, "batch"))
+        open = "rem ";
+    else if (!strcmp(lexer, "css"))
+        open = "/*", close = "*/";
+    else if (!strcmp(lexer, "hypertext") || !strcmp(lexer, "xml") || !strcmp(lexer, "markdown"))
+        open = "<!--", close = "-->";
+    else if (!strcmp(lexer, "python") || !strcmp(lexer, "bash") || !strcmp(lexer, "ruby") || !strcmp(lexer, "yaml") ||
+             !strcmp(lexer, "toml") || !strcmp(lexer, "makefile") || !strcmp(lexer, "cmake") || !strcmp(lexer, "r") ||
+             !strcmp(lexer, "perl") || !strcmp(lexer, "powershell") || !strcmp(lexer, "props"))
+        open = "#";
+    if (!open)
+        return;
+    n = strlen(open);
+    m = strlen(close);
+
+    /* are all the lines with text commented already, and how deep are they? */
+    for (i = first; i <= last; i++)
+    {
+        pos = Sci(SCI_GETLINEINDENTPOSITION, i, 0);
+        end = Sci(SCI_GETLINEENDPOSITION, i, 0);
+        if (pos == end)
+            continue;
+        k = Sci(SCI_GETLINEINDENTATION, i, 0);
+        if (indent < 0 || (sptr_t)k < indent)
+            indent = k;
+        for (k = 0; k < n && pos + (sptr_t)k < end; k++)
+            head[k] = (char)Sci(SCI_GETCHARAT, pos + k, 0);
+        if (k < n || _strnicmp(head, open, n))
+            all = 0;
+    }
+    if (indent < 0)
+        all = 0;
+
+    Sci(SCI_BEGINUNDOACTION, 0, 0);
+    for (i = first; i <= last; i++)
+    {
+        pos = Sci(SCI_GETLINEINDENTPOSITION, i, 0);
+        end = Sci(SCI_GETLINEENDPOSITION, i, 0);
+        if (pos == end && first != last)
+            continue;
+        if (all)
+        {
+            if (m && end - pos >= (sptr_t)(n + m))
+            {
+                sptr_t from = end - m;
+                for (k = 0; k < m && (char)Sci(SCI_GETCHARAT, from + k, 0) == close[k]; k++)
+                    ;
+                if (k == m)
+                {
+                    if (from > pos + (sptr_t)n && Sci(SCI_GETCHARAT, from - 1, 0) == ' ')
+                        from--;
+                    Sci(SCI_DELETERANGE, from, end - from);
+                }
+            }
+            k = n;
+            if (open[n - 1] != ' ' && Sci(SCI_GETCHARAT, pos + n, 0) == ' ')
+                k++;
+            Sci(SCI_DELETERANGE, pos, k);
+        }
+        else
+        {
+            sptr_t at = indent < 0 ? pos : Sci(SCI_FINDCOLUMN, i, indent);
+            if (m)
+            {
+                sprintf_s(head, sizeof(head), " %s", close);
+                Sci(SCI_INSERTTEXT, end, (sptr_t)head);
+            }
+            sprintf_s(head, sizeof(head), "%s%s", open, open[n - 1] == ' ' ? "" : " ");
+            Sci(SCI_INSERTTEXT, at, (sptr_t)head);
+            if (first == last && a == b && a == at) /* the caret moves along */
+                Sci(SCI_GOTOPOS, a + strlen(head), 0);
+        }
+    }
+    Sci(SCI_ENDUNDOACTION, 0, 0);
+}
+
 static void Command(int id)
 {
     wchar_t path[MAX_PATH] = L"";
 
+    /* most commands act on the editor, so bring it back first */
+    if (DiffView_Path()[0] && id != ID_MENU_FILE && id != ID_MENU_VIEW && id != ID_TOGGLE &&
+        id != ID_GITPANEL && id != ID_MINIMAP && id != ID_TERMINAL && id != ID_NEWTERM && id != ID_SPLITTERM)
+    {
+        CloseDiff();
+        if (id == ID_CLOSETAB) /* that closed "the tab" in front */
+            return;
+    }
+    if (Tabs_Page() && (id == ID_FIND || id == ID_REPLACE || id == ID_FINDNEXT || id == ID_FINDPREV || id == ID_GOTO || id == ID_COMMENT))
+        return;
+    if (id >= ID_SAVE_ENC && id < ID_SAVE_ENC + ENC_COUNT)
+    {
+        SetEncoding(id - ID_SAVE_ENC);
+        return;
+    }
+    if (id >= ID_OPEN_ENC && id < ID_OPEN_ENC + ENC_COUNT)
+    {
+        ReopenAs(id - ID_OPEN_ENC);
+        return;
+    }
     switch (id)
     {
     case ID_MENU_FILE:
@@ -1083,9 +1950,38 @@ static void Command(int id)
     case ID_REPLACE:
         Find_Show(id == ID_REPLACE);
         break;
+    case ID_QUICKOPEN:
+    case ID_SEARCH:
+        Palette_Show(id == ID_SEARCH);
+        break;
+    case ID_COMMENT:
+        ToggleComment();
+        break;
     case ID_GOTO:
         if (!Image_IsImage(g_path))
             Goto_Show();
+        break;
+    case ID_SETTINGS:
+        OpenSettings();
+        SetFocus(g_edit);
+        break;
+    case ID_SPLITEDIT:
+        ToggleSplit();
+        break;
+    case ID_PREVIEW:
+        g_showPreview = !g_showPreview;
+        CheckMenuItem(g_menu, ID_PREVIEW, g_showPreview ? MF_CHECKED : MF_UNCHECKED);
+        Layout();
+        if (g_showPreview && !g_previewShown)
+            Dialog_Box(g_main, L"Markdown（.md）のファイルを開くと、右側にプレビューが表示されます。", L"PromEditor",
+                       MB_ICONINFORMATION);
+        break;
+    case ID_WRAP:
+        Settings_ToggleWrap();
+        ApplyPrefs(g_edit);
+        ApplyPrefs(g_other);
+        CheckMenuItem(g_menu, ID_WRAP, Settings_Get()->wordWrap ? MF_CHECKED : MF_UNCHECKED);
+        Minimap_Update();
         break;
     case ID_MINIMAP:
         g_showMap = !g_showMap;
@@ -1117,7 +2013,7 @@ static void Command(int id)
         break;
     case ID_NEXTTAB:
     case ID_PREVTAB:
-        SwitchTab((Tabs_Current() + (id == ID_NEXTTAB ? 1 : Tabs_Count() - 1)) % Tabs_Count());
+        SwitchTab(Tabs_Cycle(id == ID_NEXTTAB ? 1 : -1));
         SetFocus(g_edit);
         break;
     case ID_OPEN:
@@ -1129,6 +2025,7 @@ static void Command(int id)
         {
             g_hasFolder = g_showTree = 1;
             Layout();
+            UpdateGit();
         }
         break;
     case ID_CLOSEFOLDER:
@@ -1137,7 +2034,19 @@ static void Command(int id)
         Tree_Close();
         g_hasFolder = 0;
         Layout();
+        UpdateGit();
         SetFocus(g_edit);
+        break;
+    case ID_GITPANEL:
+        g_showGit = !g_showGit;
+        CheckMenuItem(g_menu, ID_GITPANEL, g_showGit ? MF_CHECKED : MF_UNCHECKED);
+        Layout();
+        UpdateGit();
+        if (!g_showGit)
+        {
+            CloseDiff();
+            SetFocus(g_edit);
+        }
         break;
     case ID_TOGGLE:
         g_showTree = !g_showTree;
@@ -1157,9 +2066,9 @@ static void Command(int id)
     case ID_SAVEAS:
         Save(1);
         break;
-    case ID_ENC_UTF8:
-    case ID_ENC_SJIS:
-        SetEncoding(id == ID_ENC_SJIS);
+    case ID_EOL_CRLF:
+    case ID_EOL_LF:
+        SetEol(id == ID_EOL_LF ? SC_EOL_LF : SC_EOL_CRLF);
         break;
     case ID_EXIT:
         SendMessageW(g_main, WM_CLOSE, 0, 0);
@@ -1172,15 +2081,27 @@ static HMENU CreateMainMenu(void)
     HMENU bar = CreateMenu(), file = CreatePopupMenu();
     AppendMenuW(file, MF_STRING, ID_NEW, L"新規(&N)\tCtrl+N");
     AppendMenuW(file, MF_STRING, ID_OPEN, L"開く(&O)...\tCtrl+O");
+    AppendMenuW(file, MF_STRING, ID_QUICKOPEN, L"ファイルをすぐ開く(&Q)...\tCtrl+P");
     AppendMenuW(file, MF_STRING, ID_FOLDER, L"フォルダーを開く(&F)...");
     AppendMenuW(file, MF_STRING, ID_CLOSEFOLDER, L"フォルダーを閉じる(&L)");
     AppendMenuW(file, MF_STRING, ID_SAVE, L"保存(&S)\tCtrl+S");
     AppendMenuW(file, MF_STRING, ID_SAVEAS, L"名前を付けて保存(&A)...\tCtrl+Shift+S");
     {
         HMENU enc = CreatePopupMenu();
-        AppendMenuW(enc, MF_STRING, ID_ENC_UTF8, L"UTF-8");
-        AppendMenuW(enc, MF_STRING, ID_ENC_SJIS, L"Shift_JIS");
-        AppendMenuW(file, MF_POPUP, (UINT_PTR)enc, L"文字コード(&E)");
+        HMENU open = CreatePopupMenu(), eol = CreatePopupMenu();
+        static const wchar_t *const names[] = {L"UTF-8", L"UTF-8 (BOM)", L"Shift_JIS", L"EUC-JP",
+                                               L"UTF-16 LE", L"UTF-16 BE"};
+        int i;
+        for (i = 0; i < ENC_COUNT; i++)
+        {
+            AppendMenuW(enc, MF_STRING, ID_SAVE_ENC + i, names[i]);
+            AppendMenuW(open, MF_STRING, ID_OPEN_ENC + i, names[i]);
+        }
+        AppendMenuW(eol, MF_STRING, ID_EOL_CRLF, L"CRLF");
+        AppendMenuW(eol, MF_STRING, ID_EOL_LF, L"LF");
+        AppendMenuW(file, MF_POPUP, (UINT_PTR)enc, L"保存する文字コード(&E)");
+        AppendMenuW(file, MF_POPUP, (UINT_PTR)open, L"文字コードを指定して開き直す(&R)");
+        AppendMenuW(file, MF_POPUP, (UINT_PTR)eol, L"改行コード(&N)");
     }
     AppendMenuW(file, MF_SEPARATOR, 0, NULL);
     AppendMenuW(file, MF_STRING, ID_CLOSETAB, L"タブを閉じる(&C)\tCtrl+W");
@@ -1188,10 +2109,16 @@ static HMENU CreateMainMenu(void)
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)file, L"ファイル(&F)");
     file = CreatePopupMenu();
     AppendMenuW(file, MF_STRING, ID_TOGGLE, L"ファイルツリー(&T)\tCtrl+B");
+    AppendMenuW(file, MF_STRING, ID_GITPANEL, L"Git パネル(&I)\tCtrl+Shift+G");
     AppendMenuW(file, MF_STRING, ID_FIND, L"検索(&S)\tCtrl+F");
     AppendMenuW(file, MF_STRING, ID_REPLACE, L"置換(&R)\tCtrl+H");
+    AppendMenuW(file, MF_STRING, ID_SEARCH, L"フォルダー内を検索(&A)\tCtrl+Shift+F");
+    AppendMenuW(file, MF_STRING, ID_COMMENT, L"行コメントの切り替え(&O)\tCtrl+/");
     AppendMenuW(file, MF_STRING, ID_GOTO, L"行へ移動(&G)...\tCtrl+G");
+    AppendMenuW(file, MF_STRING, ID_SPLITEDIT, L"エディターを分割(&E)\tCtrl+\\");
     AppendMenuW(file, MF_STRING | MF_CHECKED, ID_MINIMAP, L"ミニマップ(&M)");
+    AppendMenuW(file, MF_STRING | (Settings_Get()->wordWrap ? MF_CHECKED : 0), ID_WRAP, L"行の折り返し(&W)\tAlt+Z");
+    AppendMenuW(file, MF_STRING, ID_PREVIEW, L"Markdown プレビュー(&V)\tCtrl+Shift+V");
     AppendMenuW(file, MF_STRING, ID_TERMINAL, L"ターミナル(&L)\tCtrl+@");
     AppendMenuW(file, MF_STRING, ID_NEWTERM, L"新しいターミナル(&N)\tCtrl+Shift+@");
     AppendMenuW(file, MF_STRING, ID_SPLITTERM, L"ターミナルを分割(&P)\tCtrl+Shift+5");
@@ -1285,7 +2212,7 @@ static int RestoreBackup(const Backup *b)
     }
     if (!path[0] || attr == INVALID_FILE_ATTRIBUTES)
     {
-        if ((g_path[0] || Sci(SCI_GETMODIFY, 0, 0) || Sci(SCI_GETLENGTH, 0, 0)) && !NewTab())
+        if ((Tabs_Page() || g_path[0] || Sci(SCI_GETMODIFY, 0, 0) || Sci(SCI_GETLENGTH, 0, 0)) && !NewTab())
             return 0; /* no free tab: kept for the next start */
         wcscpy_s(g_path, MAX_PATH, path);
         g_lang = Lang_Apply(g_edit, g_create, g_path);
@@ -1321,7 +2248,7 @@ static void RecoverBackups(void)
         swprintf_s(text + wcslen(text), ARRAYSIZE(text) - wcslen(text),
                    L"\n\n注意: %d 件は、バックアップ後にファイルが変更または削除されています。保存すると現在の内容を上書きします。",
                    g_conflicts);
-    MessageBoxW(g_main, text, L"PromEditor", g_conflicts ? MB_ICONWARNING : MB_ICONINFORMATION);
+    Dialog_Box(g_main, text, L"PromEditor", g_conflicts ? MB_ICONWARNING : MB_ICONINFORMATION);
 }
 
 /* files and folders from Explorer: opened when nothing else is in the way */
@@ -1364,6 +2291,7 @@ static void OpenQueued(void)
         {
             g_hasFolder = g_showTree = 1;
             Layout();
+            UpdateGit();
         }
         free(path);
     }
@@ -1452,15 +2380,18 @@ static void ShowDropHint(int folder)
 
     GetClientRect(g_main, &r);
     r.bottom -= STATUS;
-    r.top = CAPTION + TABS_H;
     if (folder && g_showTree)
     {
-        r.top = CAPTION;
-        r.right = g_treeWidth;
+        r.top = CAPTION + PAD_TOP;
+        r.left = TREE_PAD;
+        r.right = TREE_PAD + g_treeWidth;
+        r.bottom -= PAD_Y;
     }
     else
     {
-        r.left = g_showTree ? g_treeWidth + SPLIT : SPLIT;
+        r = EditorPanel();
+        r.top += PANEL_TOP + TABS_H;
+        r.bottom -= PANEL_CAP;
         if (g_showTerm && GetWindowRect(g_term, &term))
         {
             ScreenToClient(g_main, (POINT *)&term);
@@ -1589,6 +2520,7 @@ static void AcceptFiles(void)
     g_tint = HintWindow(55);
     g_hint = HintWindow(240);
     RegisterDragDrop(g_main, &g_windowDrop); /* everywhere except the editor */
+    RevokeDragDrop(g_other);                 /* the window's target covers it */
     /* the property is where OLE keeps the registered target */
     g_sciDrop = (IDropTarget *)GetPropW(g_edit, L"OleDropTargetInterface");
     if (!g_sciDrop)
@@ -1638,12 +2570,19 @@ static int Quit(void)
     return 1;
 }
 
+static HWND g_gitFocus; /* the commit box to return to */
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     LRESULT result;
     /* remember where the keyboard was when leaving the window */
     if (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE)
+    {
+        HWND focus = GetFocus();
         g_termFocus = g_term && Terminal_HasFocus();
+        /* a commit box gets the keyboard back too */
+        g_gitFocus = focus && g_gitPanel && IsChild(g_gitPanel, focus) ? focus : NULL;
+    }
     if (msg == WM_ACTIVATE && LOWORD(wp) != WA_INACTIVE)
         PostMessageW(hwnd, WM_APP_DISK, 0, 0);
     if (Caption_Message(hwnd, msg, wp, lp, &result))
@@ -1656,37 +2595,146 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         DrawStatus(hwnd);
         return 0;
     case WM_COMMAND:
+        /* Scintilla also reports focus changes here, with id 0: not a command, and
+           taken as one it closed the diff as soon as the focus moved to it */
+        if (lp && ((HWND)lp == g_edit || (HWND)lp == g_other))
+            return 0;
         Command(LOWORD(wp));
         return 0;
     case WM_NOTIFY:
-    {
-        NMHDR *hdr = (NMHDR *)lp;
-        if (g_tree && hdr->hwndFrom == g_tree)
-            return Tree_Notify(hwnd, hdr);
-        else if (hdr->code == SCN_SAVEPOINTLEFT || hdr->code == SCN_SAVEPOINTREACHED)
-            UpdateTitle();
-        else if (hdr->code == SCN_MODIFIED && hdr->hwndFrom == g_edit)
+        if (((NMHDR *)lp)->code == SCN_STYLENEEDED)
         {
-            if (((SCNotification *)lp)->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))
-                Tabs_Changed();
+            Lang_Style(((NMHDR *)lp)->hwndFrom, ((SCNotification *)lp)->position);
+            return 0;
         }
-        else if (hdr->code == SCN_CHARADDED)
-            AutoEdit_CharAdded(g_edit, ((SCNotification *)lp)->ch);
-        else if ((hdr->code == SCN_FOCUSIN || hdr->code == SCN_FOCUSOUT) && hdr->hwndFrom == g_edit)
-            MarkCaretLine(hdr->code == SCN_FOCUSIN);
-        else if (hdr->code == SCN_UPDATEUI)
+        {
+            NMHDR *hdr = (NMHDR *)lp;
+            if (g_tree && hdr->hwndFrom == g_tree)
+                return Tree_Notify(hwnd, hdr);
+            else if (hdr->code == SCN_SAVEPOINTLEFT || hdr->code == SCN_SAVEPOINTREACHED)
+            {
+                UpdateTitle();
+                if (hdr->code == SCN_SAVEPOINTREACHED)
+                    UpdateGit();
+            }
+            else if (hdr->code == SCN_MODIFIED && hdr->hwndFrom == g_edit)
+            {
+                if (((SCNotification *)lp)->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))
+                {
+                    Tabs_Changed();
+                    if (g_previewShown)
+                        Preview_Changed(g_edit);
+                    SetTimer(hwnd, TIMER_CHANGES, CHANGES_MS, NULL);
+                }
+            }
+            else if (hdr->code == SCN_CHARADDED)
+                AutoEdit_CharAdded(g_edit, ((SCNotification *)lp)->ch);
+            else if ((hdr->code == SCN_FOCUSIN || hdr->code == SCN_FOCUSOUT) && hdr->hwndFrom == g_edit)
+                MarkCaretLine(hdr->code == SCN_FOCUSIN);
+            else if (hdr->code == SCN_UPDATEUI)
+            {
+                RECT r;
+                /* another file may have come to the editor */
+                if (WantsPreview() != g_previewShown)
+                    Layout();
+                else if (g_previewShown && hdr->hwndFrom == g_edit &&
+                         (((SCNotification *)lp)->updated & SC_UPDATE_V_SCROLL))
+                    Preview_Sync(g_edit);
+                MarkCaretLine(GetFocus() == g_edit);
+                HighlightBrace();
+                Colors_Update((HWND)hdr->hwndFrom);
+                Minimap_Update();
+                GetClientRect(hwnd, &r);
+                r.top = r.bottom - STATUS;
+                InvalidateRect(hwnd, &r, FALSE);
+            }
+            return 0;
+        }
+    case WM_APP_GIT:
+        if (Git_Apply())
         {
             RECT r;
-            MarkCaretLine(GetFocus() == g_edit);
-            HighlightBrace();
-            Colors_Update(g_edit);
-            Minimap_Update();
             GetClientRect(hwnd, &r);
             r.top = r.bottom - STATUS;
             InvalidateRect(hwnd, &r, FALSE);
+            InvalidateRect(g_tree, NULL, FALSE);
+            Tabs_Redraw();
+            GitPanel_Refresh();
+            DiffView_Refresh();
+            UpdateChanges(0);
+        }
+        return 0;
+    case WM_APP_KEYS:
+    {
+        int k;
+        HACCEL made = CreateAcceleratorTableW(g_keyTable, g_keyTotal);
+        if (g_accel)
+            DestroyAcceleratorTable(g_accel);
+        g_accel = made;
+        for (k = 0; k < ARRAYSIZE(g_keyIds); k++) /* the menu's labels follow */
+        {
+            wchar_t label[128], key[64], *tab;
+            MENUITEMINFOW item = {sizeof(item), MIIM_STRING};
+            if (!GetMenuStringW(g_menu, g_keyIds[k], label, 60, MF_BYCOMMAND))
+                continue;
+            tab = wcschr(label, L'\t');
+            if (tab)
+                *tab = 0;
+            Settings_KeyText(g_keyIds[k], key, ARRAYSIZE(key));
+            wcscat_s(label, ARRAYSIZE(label), L"\t");
+            wcscat_s(label, ARRAYSIZE(label), key);
+            item.dwTypeData = label;
+            SetMenuItemInfoW(g_menu, g_keyIds[k], FALSE, &item);
         }
         return 0;
     }
+    case WM_APP_JUMP:
+        if (lp)
+        {
+            OpenInTab((const wchar_t *)lp);
+            if (wp && !Tabs_Page() && !_wcsicmp(g_path, (const wchar_t *)lp))
+            {
+                sptr_t top = Sci(SCI_VISIBLEFROMDOCLINE, wp - 1, 0) - Sci(SCI_LINESONSCREEN, 0, 0) / 2;
+                Sci(SCI_GOTOLINE, wp - 1, 0);
+                Sci(SCI_SETFIRSTVISIBLELINE, top < 0 ? 0 : top, 0);
+            }
+        }
+        SetFocus(g_edit);
+        return 0;
+    case WM_APP_PREFS:
+        if (Settings_Get()->theme != g_theme)
+            ApplyTheme();
+        ApplyPrefs(g_edit);
+        ApplyPrefs(g_other);
+        g_lang = Lang_Apply(g_edit, g_create, g_path); /* copies the size to every style */
+        MarkCaretLine(0);
+        CheckMenuItem(g_menu, ID_WRAP, Settings_Get()->wordWrap ? MF_CHECKED : MF_UNCHECKED);
+        if (Settings_Get()->minimap != g_showMap)
+            Command(ID_MINIMAP);
+        return 0;
+    case WM_APP_SPLIT:
+        ToggleSplit();
+        return 0;
+    case WM_APP_PREVIEWCLOSE:
+        g_showPreview = 0;
+        CheckMenuItem(g_menu, ID_PREVIEW, MF_UNCHECKED);
+        Layout();
+        SetFocus(g_edit);
+        return 0;
+    case WM_APP_PANEL:
+        if (wp == PANEL_SETTINGS)
+            Command(ID_SETTINGS);
+        else if (wp == 2)
+            Command(ID_GITPANEL);
+        else if (wp)
+            ShowTerminal(!g_showTerm);
+        else
+            Command(ID_TOGGLE);
+        return 0;
+    case WM_APP_GROUP:
+        if (g_split && (int)wp != g_side)
+            SwapSides();
+        return 0;
     case WM_APP_TAB:
         if (lp)
             CloseTab((int)wp);
@@ -1705,7 +2753,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (wp == TIMER_BACKUP)
             Backup_Sync();
         else if (wp == TIMER_DISK)
+        {
             CheckDisk();
+            UpdateGit(); /* also sees commands run in a terminal */
+            UpdateChanges(0);
+            DiffView_Refresh();
+        }
+        else if (wp == TIMER_CHANGES)
+        {
+            KillTimer(hwnd, TIMER_CHANGES);
+            UpdateChanges(1);
+        }
         else if (wp == TIMER_OPEN)
             OpenQueued();
         return 0;
@@ -1724,6 +2782,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_APP_DISK:
         CheckDisk();
+        UpdateGit();
         return 0;
     case WM_APP_RUN:
         if (Run_IsRunning(g_path))
@@ -1769,7 +2828,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_APP_FINDBAR:
+        if (Find_Height())
+            DiffView_Close();
         Layout();
+        return 0;
+    case WM_APP_DIFF:
+        OpenDiff((const wchar_t *)lp);
+        free((void *)lp);
+        return 0;
+    case WM_APP_OPENREPO:
+        if (lp)
+        {
+            QueueOpen((wchar_t *)lp);
+            free((void *)lp);
+            OpenQueued();
+        }
+        else
+            Command(ID_FOLDER);
+        return 0;
+    case WM_APP_DIFFCLOSE:
+        CloseDiff();
         return 0;
     case WM_APP_OPENFILE:
     {
@@ -1789,6 +2867,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SetCursor(LoadCursorW(NULL, IDC_SIZEWE));
             return TRUE;
         }
+        if ((HWND)wp == hwnd && OnPreviewSplitter(pt.x, pt.y))
+        {
+            SetCursor(LoadCursorW(NULL, IDC_SIZEWE));
+            return TRUE;
+        }
+        if ((HWND)wp == hwnd && g_split && PtInRect(&g_divider, pt))
+        {
+            SetCursor(LoadCursorW(NULL, IDC_SIZEWE));
+            return TRUE;
+        }
         break;
     }
     case WM_LBUTTONDOWN:
@@ -1797,17 +2885,50 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_drag = 1;
             SetCapture(hwnd);
         }
+        else if (OnPreviewSplitter((short)LOWORD(lp), (short)HIWORD(lp)))
+        {
+            g_dragPreview = 1;
+            SetCapture(hwnd);
+        }
+        else
+        {
+            POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
+            if (g_split && PtInRect(&g_divider, pt))
+            {
+                g_dragSplit = 1;
+                SetCapture(hwnd);
+            }
+        }
         return 0;
     case WM_MOUSEMOVE:
         if (g_drag)
             DragTree((short)LOWORD(lp));
+        else if (g_dragPreview)
+        {
+            RECT client;
+            GetClientRect(hwnd, &client);
+            g_previewWidth = client.right - TREE_PAD - (short)LOWORD(lp);
+            if (g_previewWidth < PREVIEW_MIN)
+                g_previewWidth = PREVIEW_MIN;
+            Layout();
+        }
+        else if (g_dragSplit)
+        {
+            RECT panel = EditorPanel();
+            int total = panel.right - panel.left - 2;
+            if (total > 0)
+                g_ratio = ((short)LOWORD(lp) - panel.left - GAP / 2) * 1000 / total;
+            g_ratio = g_ratio < 250 ? 250 : g_ratio > 750 ? 750
+                                                          : g_ratio;
+            Layout();
+        }
         return 0;
     case WM_LBUTTONUP:
-        if (g_drag)
+        if (g_drag || g_dragSplit || g_dragPreview)
             ReleaseCapture();
         return 0;
     case WM_CAPTURECHANGED:
-        g_drag = 0;
+        g_drag = g_dragSplit = g_dragPreview = 0;
         return 0;
     case WM_CLOSE:
         if (Quit())
@@ -1825,8 +2946,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             Layout();
         return 0;
     case WM_SETFOCUS:
-        SetFocus(g_termFocus && g_showTerm ? g_term : g_edit);
+        if (g_gitFocus && IsWindowVisible(g_gitFocus))
+            SetFocus(g_gitFocus);
+        else if (!g_termFocus && DiffView_Path()[0])
+            DiffView_Focus();
+        else
+            SetFocus(g_termFocus && g_showTerm ? g_term : g_edit);
         g_termFocus = 0;
+        g_gitFocus = NULL;
         return 0;
     case WM_DESTROY:
         RevokeDragDrop(hwnd);
@@ -1847,9 +2974,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     WNDCLASSW wc = {0};
     HWND hwnd;
     MSG msg;
-    HACCEL accel;
     int restore;
-    ACCEL keys[] = {
+    static ACCEL keys[] = {
         {FCONTROL | FVIRTKEY, 'N', ID_NEW},
         {FCONTROL | FVIRTKEY, 'W', ID_CLOSETAB},
         {FCONTROL | FVIRTKEY, VK_TAB, ID_NEXTTAB},
@@ -1862,6 +2988,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         {FVIRTKEY, VK_F3, ID_FINDNEXT},
         {FSHIFT | FVIRTKEY, VK_F3, ID_FINDPREV},
         {FCONTROL | FVIRTKEY, 'B', ID_TOGGLE},
+        {FCONTROL | FSHIFT | FVIRTKEY, 'G', ID_GITPANEL},
+        {FCONTROL | FVIRTKEY, VK_OEM_5, ID_SPLITEDIT}, /* the yen / backslash keys */
+        {FCONTROL | FVIRTKEY, VK_OEM_102, ID_SPLITEDIT},
+        {FCONTROL | FSHIFT | FVIRTKEY, 'V', ID_PREVIEW},
         {FCONTROL | FVIRTKEY, VK_OEM_3, ID_TERMINAL}, /* @ (JIS), ` (US) */
         {FCONTROL | FSHIFT | FVIRTKEY, VK_OEM_3, ID_NEWTERM},
         {FALT | FVIRTKEY, 'F', ID_MENU_FILE},
@@ -1869,6 +2999,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         {FCONTROL | FVIRTKEY, 'O', ID_OPEN},
         {FCONTROL | FVIRTKEY, 'S', ID_SAVE},
         {FCONTROL | FSHIFT | FVIRTKEY, 'S', ID_SAVEAS},
+        {FCONTROL | FVIRTKEY, 'P', ID_QUICKOPEN},
+        {FCONTROL | FSHIFT | FVIRTKEY, 'F', ID_SEARCH},
+        {FCONTROL | FVIRTKEY, VK_OEM_2, ID_COMMENT}, /* the / key */
+        {FALT | FVIRTKEY, 'Z', ID_WRAP},
     };
 
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -1899,16 +3033,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     lex = LoadLibraryW(L"Lexilla.dll");
     if (!sci || !lex)
     {
-        MessageBoxW(NULL, L"Scintilla.dll / Lexilla.dll が読み込めません。", L"PromEditor", MB_ICONERROR);
+        Dialog_Box(NULL, L"Scintilla.dll / Lexilla.dll が読み込めません。", L"PromEditor", MB_ICONERROR);
         return 1;
     }
+    Settings_Load();
+    g_theme = Settings_Get()->theme;
+    Theme_Set(g_theme);
+    g_lexilla = lex;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst;
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1)); /* see src\app.rc */
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc.lpszClassName = L"PromEditorMain";
     wc.hbrBackground = CreateSolidBrush(RGB(45, 45, 48));
-    Ui_InitDarkMode();
+    Ui_InitDarkMode(Theme_Dark(0));
     RegisterClassW(&wc);
 
     hwnd = CreateWindowExW(0, wc.lpszClassName, L"PromEditor", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -1924,17 +3062,43 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         return 1;
 
     SetupEditor(lex);
+    ApplyPrefs(g_edit);
+    {
+        /* the second view of a split, set up like the first one */
+        HWND first = g_edit;
+        g_other = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD, 0, 0, 0, 0, hwnd, NULL, inst, NULL);
+        if (!g_other)
+            return 1;
+        g_edit = g_other;
+        SetupEditor(lex);
+        ApplyPrefs(g_other);
+        g_edit = first;
+        SetWindowSubclass(g_other, OtherProc, 1, 0);
+    }
     if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED)))
         return 1;
     g_tree = Tree_Create(hwnd, inst);
     if (!g_tree)
         return 1;
     Tabs_Create(hwnd, g_edit, inst);
+    Sci(SCI_SETREADONLY, 1, 0); /* the first tab is the welcome page */
     Backup_Init(inst);
     Find_Create(hwnd, g_edit, inst);
     Goto_Create(hwnd, g_edit, inst);
-    Minimap_Create(hwnd, g_edit, inst);
+    Minimap_Create(hwnd, g_edit, g_other, inst);
     Image_Create(hwnd, inst);
+    Welcome_Create(hwnd, inst, ID_NEW, ID_OPEN, ID_FOLDER, ID_SETTINGS);
+    Settings_Create(hwnd, inst);
+    Palette_Create(hwnd, inst);
+    g_gitPanel = GitPanel_Create(hwnd, inst);
+    if (!g_gitPanel)
+        return 1;
+    Account_Create(hwnd, inst);
+    g_diffView = DiffView_Create(hwnd, inst, g_create);
+    if (!g_diffView)
+        return 1;
+    if (!Preview_Create(hwnd, inst))
+        return 1;
     g_term = Terminal_Create(hwnd, inst);
     if (!g_term)
         return 1;
@@ -1954,8 +3118,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     if (restore)
         g_treeWidth = g_session.treeWidth;
     Layout();
+    Git_Init(hwnd);
+    UpdateGit();
     UpdateTitle();
-    accel = CreateAcceleratorTableW(keys, ARRAYSIZE(keys));
+    {
+        static const wchar_t *const names[] = {L"新規", L"開く", L"保存", L"名前を付けて保存", L"タブを閉じる", L"検索", L"置換",
+                                               L"次を検索", L"前を検索", L"行へ移動", L"ファイルツリー", L"Git パネル", L"エディターを分割",
+                                               L"Markdown プレビュー", L"ターミナル", L"新しいターミナル", L"実行", L"停止",
+                                               L"ファイルをすぐ開く", L"フォルダー内を検索", L"行コメントの切り替え",
+                                               L"行の折り返し"};
+        g_keyTable = keys;
+        g_keyTotal = ARRAYSIZE(keys);
+        Settings_SetKeys(keys, g_keyTotal, g_keyIds, names, ARRAYSIZE(g_keyIds));
+        SendMessageW(hwnd, WM_APP_KEYS, 0, 0);
+    }
     Cloak(TRUE);
     /* ignore a saved position that is no longer on any monitor */
     if (restore && g_session.hasWindow && MonitorFromRect(&g_session.window, MONITOR_DEFAULTTONULL))
@@ -1969,6 +3145,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         ShowWindow(hwnd, show);
     if (restore)
         RestoreFiles(&g_session);
+    DropWelcome();
     /* finish painting everything, then show the window */
     RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     DwmFlush();
@@ -1985,10 +3162,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         if (argv[i])
             QueueOpen(argv[i]);
     OpenQueued();
+    DropWelcome();
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0)
     {
-        if (Terminal_Wants(&msg))
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && DiffView_Path()[0] &&
+            IsChild(g_diffView, msg.hwnd))
+            CloseDiff();
+        else if (Settings_Recording(&msg))
+            DispatchMessageW(&msg);
+        else if (Terminal_Wants(&msg))
         {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -1998,7 +3181,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        else if (!Goto_Message(&msg) && !Find_Message(&msg) && !TranslateAcceleratorW(hwnd, accel, &msg))
+        else if (!GitView_Message(&msg) && !Publish_Message(&msg) && !Repos_Message(&msg) && !GitPanel_Message(&msg) && !Palette_Message(&msg) && !Goto_Message(&msg) && !Find_Message(&msg) && !TranslateAcceleratorW(hwnd, g_accel, &msg))
         {
             if (msg.hwnd == g_edit && msg.message == WM_KEYDOWN && msg.wParam == VK_BACK &&
                 GetKeyState(VK_CONTROL) >= 0)
