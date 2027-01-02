@@ -33,10 +33,12 @@ typedef struct
     int isNew;      /* it was just created by the menu */
     int cancel;
     wchar_t typed[MAX_PATH];
+    HANDLE watch; /* signaled when names under the folder change; NULL: none */
 } Pane;
 static Pane g_panes[2] = {{.hotButton = -1}, {.hotButton = -1}};
 static Pane *g_p = g_panes; /* the one the code works on right now */
 static int g_active;        /* the one the person used last */
+static int g_deleting;      /* Delete() holds an item: no rereading meanwhile */
 
 /* the names used below, for the current pane */
 #define g_tree (g_p->tree)
@@ -51,6 +53,7 @@ static int g_active;        /* the one the person used last */
 #define g_isNew (g_p->isNew)
 #define g_cancel (g_p->cancel)
 #define g_typed (g_p->typed)
+#define g_watch (g_p->watch)
 
 enum
 {
@@ -335,6 +338,25 @@ HWND Tree_Create(HWND parent, HINSTANCE inst)
     return CreatePane(parent, inst);
 }
 
+static void Unwatch(void)
+{
+    if (g_watch)
+        FindCloseChangeNotification(g_watch);
+    g_watch = NULL;
+}
+
+static void Watch(const wchar_t *folder)
+{
+    wchar_t root[MAX_PATH];
+    HANDLE h;
+    Unwatch();
+    /* "C:" alone means the current directory */
+    swprintf_s(root, MAX_PATH, L"%s\\", folder);
+    h = FindFirstChangeNotificationW(root, TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME);
+    if (h != INVALID_HANDLE_VALUE)
+        g_watch = h;
+}
+
 int Tree_OpenPath(const wchar_t *folder)
 {
     wchar_t path[MAX_PATH];
@@ -359,12 +381,14 @@ int Tree_OpenPath(const wchar_t *folder)
     g_closed = 0;
     TreeView_DeleteAllItems(g_tree);
     wcscpy_s(g_folder, MAX_PATH, path);
+    Watch(path); /* before reading, so that no change is missed */
     AddChildren(TVI_ROOT, path);
     return 1;
 }
 
 void Tree_Close(void)
 {
+    Unwatch();
     g_edit = NULL;
     g_closed = g_near = 0;
     g_hotButton = -1;
@@ -572,8 +596,10 @@ static void Delete(HWND parent, HTREEITEM item)
     op.pFrom = from;
     /* still warns if the file cannot go to the recycle bin */
     op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING;
-    if (SHFileOperationW(&op) || op.fAnyOperationsAborted ||
-        GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
+    g_deleting++;
+    flags = SHFileOperationW(&op);
+    g_deleting--;
+    if (flags || op.fAnyOperationsAborted || GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
         return; /* Windows has already shown why */
     TreeView_DeleteItem(g_tree, item);
     TellTabs(parent, FILEOP_DELETED, path, NULL);
@@ -641,6 +667,163 @@ static void Refresh(HTREEITEM parent, const wchar_t *dir)
             InsertSorted(parent, path, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
     } while (FindNextFileW(find, &fd));
     FindClose(find);
+}
+
+void Tree_Sync(HWND parent)
+{
+    GUITHREADINFO gui = {sizeof(gui)};
+    int i, before;
+
+    /* not during a dialog, a menu or a drag: they may hold on to an item */
+    if (g_deleting || !IsWindowEnabled(parent) || GetCapture() ||
+        (GetGUIThreadInfo(GetCurrentThreadId(), &gui) && (gui.flags & GUI_INMENUMODE)))
+        return;
+    before = Tree_Use(0);
+    for (i = 0; i < 2; i++)
+    {
+        Tree_Use(i);
+        /* while a name is typed the change stays pending */
+        if (!g_watch || g_edit || WaitForSingleObject(g_watch, 0) != WAIT_OBJECT_0)
+            continue;
+        if (!FindNextChangeNotification(g_watch))
+            Unwatch();
+        Refresh(TVI_ROOT, g_folder);
+        InvalidateRect(g_tree, NULL, FALSE);
+    }
+    Tree_Use(before);
+}
+
+int Tree_DropTarget(int pane, POINT screen, wchar_t *dir)
+{
+    int before = Tree_Use(pane), result = 0;
+    /* no highlight stays behind in the other explorer */
+    if (g_panes[!pane].tree && TreeView_GetDropHilight(g_panes[!pane].tree))
+        TreeView_SelectDropTarget(g_panes[!pane].tree, NULL);
+    if (g_folder[0])
+    {
+        HTREEITEM item = NULL;
+        Node *node;
+        if (IsWindowVisible(g_tree) && WindowFromPoint(screen) == g_tree)
+        {
+            TVHITTESTINFO hit = {0};
+            hit.pt = screen;
+            ScreenToClient(g_tree, &hit.pt);
+            item = TreeView_HitTest(g_tree, &hit);
+        }
+        node = NodeOf(item);
+        if (node && !node->isDir) /* a file stands for its folder */
+        {
+            item = TreeView_GetParent(g_tree, item);
+            node = NodeOf(item);
+        }
+        wcscpy_s(dir, MAX_PATH, node ? node->path : g_folder);
+        if (TreeView_GetDropHilight(g_tree) != item)
+            TreeView_SelectDropTarget(g_tree, item);
+        result = item ? 2 : 1;
+    }
+    Tree_Use(before);
+    return result;
+}
+
+void Tree_DropEnd(void)
+{
+    int i;
+    for (i = 0; i < 2; i++)
+        if (g_panes[i].tree && TreeView_GetDropHilight(g_panes[i].tree))
+            TreeView_SelectDropTarget(g_panes[i].tree, NULL);
+}
+
+/* "name", "name copy", "name copy 2"... : the first one not taken, as in VS Code */
+static int FreeName(const wchar_t *dir, const wchar_t *name, int isDir, wchar_t *out)
+{
+    const wchar_t *dot = isDir ? NULL : wcsrchr(name, L'.');
+    int i, n, stem;
+
+    if (!dot || dot == name) /* ".gitignore" has no extension */
+        dot = name + wcslen(name);
+    stem = (int)(dot - name);
+    for (i = 0; i < 1000; i++)
+    {
+        if (!i)
+            n = _snwprintf_s(out, MAX_PATH, _TRUNCATE, L"%s\\%s", dir, name);
+        else if (i == 1)
+            n = _snwprintf_s(out, MAX_PATH, _TRUNCATE, L"%s\\%.*s copy%s", dir, stem, name, dot);
+        else
+            n = _snwprintf_s(out, MAX_PATH, _TRUNCATE, L"%s\\%.*s copy %d%s", dir, stem, name, i, dot);
+        if (n < 0)
+            return 0;
+        if (GetFileAttributesW(out) == INVALID_FILE_ATTRIBUTES)
+            return 1;
+    }
+    return 0;
+}
+
+void Tree_Import(HWND parent, int pane, const wchar_t *dir, wchar_t (*paths)[MAX_PATH], int count)
+{
+    int i, failed = 0, inside = 0, before;
+    HTREEITEM item;
+
+    for (i = 0; i < count; i++)
+    {
+        wchar_t from[MAX_PATH + 1] = {0}, to[MAX_PATH + 1] = {0}; /* lists end with two zeros */
+        SHFILEOPSTRUCTW op = {0};
+        DWORD attr = GetFileAttributesW(paths[i]);
+        size_t len;
+        int isDir;
+
+        wcscpy_s(from, MAX_PATH, paths[i]);
+        len = wcslen(from);
+        isDir = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+        /* a folder into itself would never end */
+        if (isDir && !_wcsnicmp(dir, from, len) && (!dir[len] || dir[len] == L'\\'))
+        {
+            inside = 1;
+            continue;
+        }
+        if (attr == INVALID_FILE_ATTRIBUTES || !*NameOf(from) || !FreeName(dir, NameOf(from), isDir, to))
+        {
+            failed = 1;
+            continue;
+        }
+        op.hwnd = parent;
+        op.wFunc = FO_COPY;
+        op.pFrom = from;
+        op.pTo = to;
+        /* no FOF_NOCONFIRMATION: Windows asks before it would replace anything */
+        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR;
+        if (SHFileOperationW(&op))
+            failed = 1;
+        if (op.fAnyOperationsAborted)
+            break; /* cancelled */
+    }
+
+    before = Tree_Use(pane);
+    if (g_folder[0])
+    {
+        Refresh(TVI_ROOT, g_folder);
+        /* open the folder that received the files */
+        for (item = TreeView_GetRoot(g_tree); item;)
+        {
+            Node *n = NodeOf(item);
+            size_t len = wcslen(n->path);
+            if (n->isDir && !_wcsnicmp(dir, n->path, len) && (!dir[len] || dir[len] == L'\\'))
+            {
+                if (!TreeView_GetChild(g_tree, item))
+                    AddChildren(item, n->path);
+                TreeView_Expand(g_tree, item, TVE_EXPAND);
+                item = dir[len] ? TreeView_GetChild(g_tree, item) : NULL;
+            }
+            else
+                item = TreeView_GetNextSibling(g_tree, item);
+        }
+        InvalidateRect(g_tree, NULL, FALSE);
+    }
+    Tree_Use(before);
+
+    if (inside)
+        Failed(parent, L"フォルダーを、そのフォルダー自身の中にはコピーできません。");
+    else if (failed)
+        Failed(parent, L"コピーできないものがありました。");
 }
 
 /* where the header buttons create: the selected folder, or the selected file's folder */

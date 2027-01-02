@@ -30,6 +30,15 @@ void Tree_ShowMenu(HWND parent, LPARAM item);
 #define WM_APP_OPENFOLDER (WM_APP + 65)
 /* sent to the main window: run in a browser tab. lParam = path (receiver must free) */
 #define WM_APP_TREEBROWSE (WM_APP + 67)
+/* rereads a folder that changed on disk; called often, does nothing otherwise */
+void Tree_Sync(HWND parent);
+/* files dragged over an explorer: highlights the folder under the point and puts
+   its path in dir. 0 if that explorer has no folder; 2 if a row is highlighted */
+int Tree_DropTarget(int pane, POINT screen, wchar_t *dir);
+void Tree_DropEnd(void);
+/* copies into dir; a taken name gets " copy" added, nothing is overwritten */
+void Tree_Import(HWND parent, int pane, const wchar_t *dir, wchar_t (*paths)[MAX_PATH], int count);
+
 void Tree_NameDone(HWND parent);
 int Tree_Editing(const MSG *msg); /* 1 = a key for the name box: no shortcuts */
 

@@ -232,6 +232,7 @@ enum
 #define COPY_OPEN 0x50454F /* WM_COPYDATA: a path from another instance */
 #define QUEUE_MAX 128
 #define WM_APP_DISK (WM_APP + 80)          /* check the current file now */
+#define WM_APP_IMPORT (WM_APP + 81)        /* lParam = Import*: copy into an explorer */
 #define GIT_W 320                          /* the Git panel, between the explorer and the editor */
 #define TREE_MIN 165                       /* dragging below half of this folds the tree */
 #define TREE_MAX 400                       /* and never more than half the window */
@@ -2596,8 +2597,9 @@ static void HideDropHint(void)
     ShowWindow(g_hint, SW_HIDE);
 }
 
-/* over the tree for folders, otherwise over the editor */
-static void ShowDropHint(int folder)
+/* over the tree for folders, otherwise over the editor.
+   copyPane >= 0: over that explorer, to copy into its folder */
+static void ShowDropHint(int folder, int copyPane)
 {
     RECT r, term;
     POINT origin = {0, 0};
@@ -2605,7 +2607,14 @@ static void ShowDropHint(int folder)
 
     GetClientRect(g_main, &r);
     r.bottom -= STATUS;
-    if (folder && g_showTree)
+    if (copyPane >= 0)
+    {
+        r.top = copyPane ? TreeGapTop() + SPLIT : CAPTION + PAD_TOP;
+        r.bottom = !copyPane && g_splitTree ? TreeGapTop() : r.bottom - PAD_Y;
+        r.left = TREE_PAD;
+        r.right = TREE_PAD + g_treeWidth;
+    }
+    else if (folder && g_showTree)
     {
         r.top = CAPTION + PAD_TOP;
         r.left = TREE_PAD;
@@ -2625,7 +2634,8 @@ static void ShowDropHint(int folder)
     }
     ClientToScreen(g_main, &origin);
     OffsetRect(&r, origin.x, origin.y);
-    g_hintText = folder ? L"ドロップしてフォルダーを開く" : L"ドロップして開く";
+    g_hintText = copyPane >= 0 ? L"ドロップしてここにコピー" : folder ? L"ドロップしてフォルダーを開く"
+                                                                      : L"ドロップして開く";
     if (width > r.right - r.left)
         width = r.right - r.left; /* a narrow tree */
     x = (r.left + r.right - width) / 2;
@@ -2668,6 +2678,65 @@ static int OnlyFolders(IDataObject *data)
     return folders;
 }
 
+/* the explorer under a screen point, or -1 */
+static int PaneAt(POINT pt)
+{
+    RECT r;
+    GetClientRect(g_main, &r);
+    ScreenToClient(g_main, &pt);
+    if (!g_showTree || pt.x < TREE_PAD || pt.x >= TREE_PAD + g_treeWidth || pt.y < CAPTION + PAD_TOP ||
+        pt.y >= r.bottom - STATUS - PAD_Y - ACCOUNT_H)
+        return -1;
+    return g_splitTree && pt.y >= TreeGapTop() + SPLIT;
+}
+
+static int g_dragFolders, g_hintState; /* what the hint shows now */
+
+/* follows the pointer: copy into an explorer's folder, otherwise open */
+static void DragHover(POINTL at)
+{
+    POINT pt = {at.x, at.y};
+    wchar_t dir[MAX_PATH];
+    int pane = PaneAt(pt), target = pane < 0 ? 0 : Tree_DropTarget(pane, pt, dir);
+    /* 1: open, 2: a highlighted row says enough, 3 and 4: the top of a pane */
+    int state = target == 2 ? 2 : target == 1 ? 3 + pane : 1;
+
+    if (!target)
+        Tree_DropEnd();
+    if (state == g_hintState)
+        return;
+    g_hintState = state;
+    if (state == 2)
+        HideDropHint();
+    else
+        ShowDropHint(g_dragFolders, state == 1 ? -1 : pane);
+}
+
+/* what was dropped on an explorer, copied after the drop has returned */
+typedef struct
+{
+    int pane, count;
+    wchar_t dir[MAX_PATH];
+    wchar_t paths[][MAX_PATH];
+} Import;
+
+static void PostImport(HDROP drop, int pane, const wchar_t *dir)
+{
+    UINT i, count = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
+    Import *im = (Import *)malloc(sizeof(Import) + count * sizeof(im->paths[0]));
+    if (!im)
+        return;
+    im->pane = pane;
+    im->count = 0;
+    wcscpy_s(im->dir, MAX_PATH, dir);
+    for (i = 0; i < count; i++)
+        if (DragQueryFileW(drop, i, NULL, 0) < MAX_PATH && DragQueryFileW(drop, i, im->paths[im->count], MAX_PATH))
+            im->count++;
+    SetForegroundWindow(g_main);
+    if (!PostMessageW(g_main, WM_APP_IMPORT, 0, (LPARAM)im))
+        free(im);
+}
+
 static HRESULT STDMETHODCALLTYPE DropQuery(IDropTarget *self, REFIID id, void **out)
 {
     if (IsEqualIID(id, &IID_IUnknown) || IsEqualIID(id, &IID_IDropTarget))
@@ -2697,7 +2766,9 @@ static HRESULT STDMETHODCALLTYPE DropEnter(IDropTarget *self, IDataObject *data,
         return S_OK;
     }
     *effect &= DROPEFFECT_COPY; /* never "move": Explorer would delete the file */
-    ShowDropHint(OnlyFolders(data));
+    g_dragFolders = OnlyFolders(data);
+    g_hintState = 0;
+    DragHover(pt);
     return S_OK;
 }
 
@@ -2706,6 +2777,8 @@ static HRESULT STDMETHODCALLTYPE DropOver(IDropTarget *self, DWORD keys, POINTL 
     if (!g_dragFiles && self == &g_editDrop)
         return g_sciDrop->lpVtbl->DragOver(g_sciDrop, keys, pt, effect);
     *effect &= g_dragFiles > 0 ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    if (g_dragFiles > 0)
+        DragHover(pt);
     return S_OK;
 }
 
@@ -2714,6 +2787,7 @@ static HRESULT STDMETHODCALLTYPE DropLeave(IDropTarget *self)
     if (!g_dragFiles && self == &g_editDrop)
         return g_sciDrop->lpVtbl->DragLeave(g_sciDrop);
     HideDropHint();
+    Tree_DropEnd();
     return S_OK;
 }
 
@@ -2726,9 +2800,23 @@ static HRESULT STDMETHODCALLTYPE DropDone(IDropTarget *self, IDataObject *data, 
     *effect &= g_dragFiles > 0 ? DROPEFFECT_COPY : DROPEFFECT_NONE;
     if (g_dragFiles > 0 && data->lpVtbl->GetData(data, &g_hdrop, &medium) == S_OK)
     {
-        QueueDrop((HDROP)medium.hGlobal);
+        POINT at = {pt.x, pt.y};
+        wchar_t dir[MAX_PATH];
+        int pane = PaneAt(at);
+        if (pane >= 0 && Tree_DropTarget(pane, at, dir))
+            PostImport((HDROP)medium.hGlobal, pane, dir);
+        else
+        {
+            if (pane >= 0 && pane != Tree_Active()) /* a folder opens where it was dropped */
+            {
+                Tree_SetActive(pane);
+                SendMessageW(g_main, WM_APP_TREEACTIVE, 0, 0);
+            }
+            QueueDrop((HDROP)medium.hGlobal);
+        }
         ReleaseStgMedium(&medium);
     }
+    Tree_DropEnd();
     return S_OK;
 }
 
@@ -2880,6 +2968,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
     case WM_APP_GIT:
+        Tree_Sync(hwnd); /* new files at once, e.g. README.md from "publish" */
         if (Git_Apply())
         {
             RECT r;
@@ -3010,6 +3099,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (wp == TIMER_DISK)
         {
             CheckDisk();
+            Tree_Sync(hwnd);
             UpdateGit(); /* also sees commands run in a terminal */
             UpdateChanges(0);
             DiffView_Refresh();
@@ -3035,7 +3125,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetForegroundWindow(hwnd);
         return TRUE;
     }
+    case WM_APP_IMPORT:
+    {
+        Import *im = (Import *)lp;
+        Tree_Import(hwnd, im->pane, im->dir, im->paths, im->count);
+        free(im);
+        UpdateGit();
+        return 0;
+    }
     case WM_APP_DISK:
+        Tree_Sync(hwnd);
         CheckDisk();
         UpdateGit();
         return 0;
