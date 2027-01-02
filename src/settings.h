@@ -11,6 +11,7 @@ typedef struct
     int minimap; /* kept by the session, shown here too */
     int wordWrap;
     int engine; /* ENGINE_*: the browser tab's first page and search */
+    int confirmOverwrite; /* ask before a drop replaces a file */
 } Prefs;
 
 enum { ENGINE_GOOGLE, ENGINE_BING, ENGINE_DUCKDUCKGO, ENGINE_YAHOO_JAPAN, ENGINES };
@@ -21,6 +22,7 @@ void Settings_Create(HWND main, HINSTANCE inst);
 void Settings_Show(int x, int y, int width, int height);
 void Settings_Hide(void);
 void Settings_ToggleWrap(void); /* from the menu or the shortcut */
+void Settings_StopOverwriteConfirm(void); /* "do not show this again" */
 
 #define WM_APP_KEYS (WM_APP + 200) /* to the main window: the shortcuts changed */
 

@@ -871,6 +871,8 @@ static void Reload(const char *data, DWORD size, int want)
 }
 
 /* did another program change the current file? other tabs are checked when shown */
+static int g_importing; /* a drop is replacing files: one may be gone for a moment */
+
 static void CheckDisk(void)
 {
     static int busy;
@@ -882,7 +884,7 @@ static void CheckDisk(void)
     int found;
 
     /* not during a dialog, a menu or a drag */
-    if (busy || !g_path[0] || !IsWindowEnabled(g_main) || GetCapture() ||
+    if (busy || g_importing || !g_path[0] || !IsWindowEnabled(g_main) || GetCapture() ||
         (GetGUIThreadInfo(GetCurrentThreadId(), &gui) && (gui.flags & GUI_INMENUMODE)))
         return;
     t = Tabs_Edit(Tabs_Current());
@@ -3128,8 +3130,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_IMPORT:
     {
         Import *im = (Import *)lp;
+        g_importing++;
         Tree_Import(hwnd, im->pane, im->dir, im->paths, im->count);
+        g_importing--;
         free(im);
+        PostMessageW(hwnd, WM_APP_DISK, 0, 0); /* reload a replaced file */
         UpdateGit();
         return 0;
     }

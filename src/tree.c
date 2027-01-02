@@ -13,6 +13,7 @@
 #include "tabs.h" /* TABS_H: the header lines up with the tabs */
 #include "find.h" /* WM_APP_FINDBAR: lay out again */
 #include "theme.h"
+#include "settings.h"
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
@@ -733,29 +734,127 @@ void Tree_DropEnd(void)
             TreeView_SelectDropTarget(g_panes[i].tree, NULL);
 }
 
-/* "name", "name copy", "name copy 2"... : the first one not taken, as in VS Code */
-static int FreeName(const wchar_t *dir, const wchar_t *name, int isDir, wchar_t *out)
+static int SameFile(const wchar_t *a, const wchar_t *b)
 {
-    const wchar_t *dot = isDir ? NULL : wcsrchr(name, L'.');
-    int i, n, stem;
-
-    if (!dot || dot == name) /* ".gitignore" has no extension */
-        dot = name + wcslen(name);
-    stem = (int)(dot - name);
-    for (i = 0; i < 1000; i++)
+    BY_HANDLE_FILE_INFORMATION info[2];
+    const wchar_t *path[2] = {a, b};
+    int i;
+    for (i = 0; i < 2; i++)
     {
-        if (!i)
-            n = _snwprintf_s(out, MAX_PATH, _TRUNCATE, L"%s\\%s", dir, name);
-        else if (i == 1)
-            n = _snwprintf_s(out, MAX_PATH, _TRUNCATE, L"%s\\%.*s copy%s", dir, stem, name, dot);
-        else
-            n = _snwprintf_s(out, MAX_PATH, _TRUNCATE, L"%s\\%.*s copy %d%s", dir, stem, name, i, dot);
-        if (n < 0)
+        HANDLE h = CreateFileW(path[i], 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        int ok;
+        if (h == INVALID_HANDLE_VALUE)
             return 0;
-        if (GetFileAttributesW(out) == INVALID_FILE_ATTRIBUTES)
-            return 1;
+        ok = GetFileInformationByHandle(h, &info[i]);
+        CloseHandle(h);
+        if (!ok)
+            return 0;
     }
-    return 0;
+    return info[0].dwVolumeSerialNumber == info[1].dwVolumeSerialNumber &&
+           info[0].nFileIndexHigh == info[1].nFileIndexHigh && info[0].nFileIndexLow == info[1].nFileIndexLow;
+}
+
+/* 1 if path is folder itself or somewhere inside it */
+static int Within(const wchar_t *path, const wchar_t *folder)
+{
+    size_t len = wcslen(folder);
+    return !_wcsnicmp(path, folder, len) && (!path[len] || path[len] == L'\\');
+}
+
+enum
+{
+    PUT_OK,
+    PUT_FAILED,
+    PUT_CANCELLED
+};
+
+static int ShellOp(HWND parent, UINT func, const wchar_t *source, const wchar_t *dest, FILEOP_FLAGS flags)
+{
+    wchar_t from[MAX_PATH + 1] = {0}, to[MAX_PATH + 1] = {0}; /* lists end with two zeros */
+    SHFILEOPSTRUCTW op = {0};
+    int result;
+
+    wcscpy_s(from, MAX_PATH, source);
+    if (dest)
+        wcscpy_s(to, MAX_PATH, dest);
+    op.hwnd = parent;
+    op.wFunc = func;
+    op.pFrom = from;
+    op.pTo = dest ? to : NULL;
+    op.fFlags = flags;
+    result = SHFileOperationW(&op);
+    return op.fAnyOperationsAborted ? PUT_CANCELLED : result ? PUT_FAILED : PUT_OK;
+}
+
+/* copies "from" to the path "to". Two folders are merged; a file that is replaced
+   goes to the recycle bin first */
+static int Put(HWND parent, const wchar_t *from, const wchar_t *to)
+{
+    DWORD a = GetFileAttributesW(from), b = GetFileAttributesW(to);
+    int result = PUT_OK;
+
+    if (a == INVALID_FILE_ATTRIBUTES)
+        return PUT_FAILED;
+    if (b != INVALID_FILE_ATTRIBUTES)
+    {
+        if (SameFile(from, to))
+            return PUT_OK; /* dropped where it already is */
+        if (a & b & FILE_ATTRIBUTE_DIRECTORY)
+        {
+            wchar_t source[MAX_PATH], dest[MAX_PATH];
+            WIN32_FIND_DATAW fd;
+            HANDLE find;
+
+            /* never follow a link to somewhere else */
+            if (((a | b) & FILE_ATTRIBUTE_REPARSE_POINT) ||
+                _snwprintf_s(source, MAX_PATH, _TRUNCATE, L"%s\\*", from) < 0 ||
+                (find = FindFirstFileW(source, &fd)) == INVALID_HANDLE_VALUE)
+                return PUT_FAILED;
+            do
+            {
+                int one;
+                if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L".."))
+                    continue;
+                if (_snwprintf_s(source, MAX_PATH, _TRUNCATE, L"%s\\%s", from, fd.cFileName) < 0 ||
+                    _snwprintf_s(dest, MAX_PATH, _TRUNCATE, L"%s\\%s", to, fd.cFileName) < 0)
+                    one = PUT_FAILED;
+                else
+                    one = Put(parent, source, dest);
+                if (one != PUT_OK)
+                    result = one;
+            } while (result != PUT_CANCELLED && FindNextFileW(find, &fd));
+            FindClose(find);
+            return result;
+        }
+        /* removing "to" must not take the source with it */
+        if (Within(from, to))
+            return PUT_FAILED;
+        result = ShellOp(parent, FO_DELETE, to, NULL,
+                               FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING);
+        if (result != PUT_OK)
+            return result;
+    }
+    return ShellOp(parent, FO_COPY, from, to, FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR);
+}
+
+/* 1 = replace it */
+static int AskOverwrite(HWND parent, const wchar_t *name, int isDir)
+{
+    wchar_t text[MAX_PATH + 240];
+    int never;
+
+    if (!Settings_Get()->confirmOverwrite)
+        return 1;
+    swprintf_s(text, ARRAYSIZE(text), L"「%s」は既にあります。上書きしますか?\n\n%s", name,
+               isDir ? L"フォルダーの中の同じ名前のファイルを置き換えます。他のファイルは残ります。置き換える前のファイルはごみ箱に移動します。"
+                     : L"置き換える前のファイルはごみ箱に移動します。");
+    if (Dialog_Check(parent, text, L"PromEditor", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+                     L"上書き", L"今後このメッセージを表示しない", &never) != IDOK)
+        return 0;
+    if (never)
+        Settings_StopOverwriteConfirm();
+    return 1;
 }
 
 void Tree_Import(HWND parent, int pane, const wchar_t *dir, wchar_t (*paths)[MAX_PATH], int count)
@@ -765,36 +864,32 @@ void Tree_Import(HWND parent, int pane, const wchar_t *dir, wchar_t (*paths)[MAX
 
     for (i = 0; i < count; i++)
     {
-        wchar_t from[MAX_PATH + 1] = {0}, to[MAX_PATH + 1] = {0}; /* lists end with two zeros */
-        SHFILEOPSTRUCTW op = {0};
+        wchar_t from[MAX_PATH], to[MAX_PATH];
         DWORD attr = GetFileAttributesW(paths[i]);
-        size_t len;
-        int isDir;
+        int isDir = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+        int result;
 
         wcscpy_s(from, MAX_PATH, paths[i]);
-        len = wcslen(from);
-        isDir = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
         /* a folder into itself would never end */
-        if (isDir && !_wcsnicmp(dir, from, len) && (!dir[len] || dir[len] == L'\\'))
+        if (isDir && Within(dir, from))
         {
             inside = 1;
             continue;
         }
-        if (attr == INVALID_FILE_ATTRIBUTES || !*NameOf(from) || !FreeName(dir, NameOf(from), isDir, to))
+        if (attr == INVALID_FILE_ATTRIBUTES || !*NameOf(from) ||
+            _snwprintf_s(to, MAX_PATH, _TRUNCATE, L"%s\\%s", dir, NameOf(from)) < 0)
         {
             failed = 1;
             continue;
         }
-        op.hwnd = parent;
-        op.wFunc = FO_COPY;
-        op.pFrom = from;
-        op.pTo = to;
-        /* no FOF_NOCONFIRMATION: Windows asks before it would replace anything */
-        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR;
-        if (SHFileOperationW(&op))
+        if (GetFileAttributesW(to) != INVALID_FILE_ATTRIBUTES &&
+            (SameFile(from, to) || !AskOverwrite(parent, NameOf(from), isDir)))
+            continue;
+        result = Put(parent, from, to);
+        if (result == PUT_CANCELLED)
+            break;
+        if (result == PUT_FAILED)
             failed = 1;
-        if (op.fAnyOperationsAborted)
-            break; /* cancelled */
     }
 
     before = Tree_Use(pane);

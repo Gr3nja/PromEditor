@@ -13,6 +13,7 @@
 #define BTN_W 76
 #define BTN_H 26
 #define GAP 6
+#define CHECK_H 28
 #define BACK RGB(30, 33, 40)
 
 typedef struct
@@ -24,6 +25,8 @@ typedef struct
     wchar_t head[1024];
     const wchar_t *body; /* after the first empty line, or NULL */
     int headH, bodyH, textX, textW, width, height;
+    const wchar_t *check; /* the checkbox's label, or NULL */
+    int checked;
 } Box;
 
 static HFONT MakeFont(int height, int weight, const wchar_t *face)
@@ -70,6 +73,19 @@ static RECT ButtonRect(const Box *b, int i)
     r.top = b->height - PAD + 4 - BTN_H;
     r.bottom = r.top + BTN_H;
     return r;
+}
+
+/* the row between the text and the buttons */
+static RECT CheckRect(const Box *b)
+{
+    RECT r = {PAD, b->height - PAD + 4 - BTN_H - CHECK_H - 6, b->width - PAD, b->height - PAD + 4 - BTN_H - 6};
+    return r;
+}
+
+static int OnCheck(const Box *b, POINT pt)
+{
+    RECT r = CheckRect(b);
+    return b->check && PtInRect(&r, pt);
 }
 
 static int ButtonAt(const Box *b, LPARAM lp)
@@ -124,6 +140,20 @@ static void Paint(HWND hwnd, const Box *b)
     SelectObject(dc, BodyFont());
     SelectObject(dc, GetStockObject(NULL_PEN));
     SelectObject(dc, GetStockObject(DC_BRUSH));
+    if (b->check)
+    {
+        RECT row = CheckRect(b), mark;
+        int y = (row.top + row.bottom) / 2;
+        SetRect(&mark, row.left, y - 7, row.left + 15, y + 8);
+        SetDCBrushColor(dc, b->checked ? RGB(3, 102, 214) : RGB(68, 74, 89));
+        RoundRect(dc, mark.left, mark.top, mark.right + 1, mark.bottom + 1, 4, 4);
+        SetTextColor(dc, RGB(255, 255, 255));
+        if (b->checked)
+            DrawTextW(dc, L"\u2713", -1, &mark, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(dc, RGB(200, 204, 214));
+        row.left = mark.right + 8;
+        DrawTextW(dc, b->check, -1, &row, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
     for (i = 0; i < b->count; i++)
     {
         /* blue: the button that Enter presses */
@@ -194,7 +224,7 @@ static LRESULT CALLBACK DialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         /* no title bar: drag the box by anything but its buttons */
         POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(hwnd, &pt);
-        return ButtonAt(b, MAKELPARAM(pt.x, pt.y)) < 0 ? HTCAPTION : HTCLIENT;
+        return ButtonAt(b, MAKELPARAM(pt.x, pt.y)) < 0 && !OnCheck(b, pt) ? HTCAPTION : HTCLIENT;
     }
     case WM_MOUSEMOVE:
     {
@@ -217,6 +247,14 @@ static LRESULT CALLBACK DialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_LBUTTONDOWN:
+    {
+        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (OnCheck(b, pt))
+        {
+            b->checked = !b->checked;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+    }
         b->pressed = ButtonAt(b, lp);
         if (b->pressed >= 0)
             SetCapture(hwnd);
@@ -314,7 +352,8 @@ static void Setup(Box *b, const wchar_t *text, UINT flags)
     b->height = PAD + h + 14 + BTN_H + PAD - 4;
 }
 
-int Dialog_Box(HWND owner, const wchar_t *text, const wchar_t *title, UINT flags)
+static int Show(HWND owner, const wchar_t *text, const wchar_t *title, UINT flags,
+                const wchar_t *ok, const wchar_t *check, int *checked)
 {
     static int registered;
     Box b = {0};
@@ -338,6 +377,13 @@ int Dialog_Box(HWND owner, const wchar_t *text, const wchar_t *title, UINT flags
         registered = RegisterClassW(&wc) != 0;
     }
     Setup(&b, text, flags);
+    if (ok)
+        b.label[0] = ok;
+    if (check)
+    {
+        b.check = check;
+        b.height += CHECK_H;
+    }
 
     GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTOPRIMARY), &mi);
     if (!owner || IsIconic(owner) || !GetWindowRect(owner, &area))
@@ -387,5 +433,19 @@ int Dialog_Box(HWND owner, const wchar_t *text, const wchar_t *title, UINT flags
         DestroyWindow(hwnd);
     if (focus && IsWindow(focus))
         SetFocus(focus);
+    if (checked)
+        *checked = b.checked;
     return b.result;
+}
+
+int Dialog_Box(HWND owner, const wchar_t *text, const wchar_t *title, UINT flags)
+{
+    return Show(owner, text, title, flags, NULL, NULL, NULL);
+}
+
+int Dialog_Check(HWND owner, const wchar_t *text, const wchar_t *title, UINT flags,
+                 const wchar_t *ok, const wchar_t *check, int *checked)
+{
+    *checked = 0;
+    return Show(owner, text, title, flags, ok, check, checked);
 }

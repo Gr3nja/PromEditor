@@ -36,7 +36,8 @@ void Tree_Sync(HWND parent);
    its path in dir. 0 if that explorer has no folder; 2 if a row is highlighted */
 int Tree_DropTarget(int pane, POINT screen, wchar_t *dir);
 void Tree_DropEnd(void);
-/* copies into dir; a taken name gets " copy" added, nothing is overwritten */
+/* copies into dir, replacing what has the same name (asks first, unless turned off);
+   a replaced file goes to the recycle bin */
 void Tree_Import(HWND parent, int pane, const wchar_t *dir, wchar_t (*paths)[MAX_PATH], int count);
 
 void Tree_NameDone(HWND parent);

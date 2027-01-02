@@ -12,7 +12,7 @@
 #include <dwmapi.h>
 
 #define BACK RGB(18, 20, 24) /* the editor's color */
-#define ROWS 7
+#define ROWS 8
 #define MARGIN 32
 #define MIN_W 300
 #define MAX_W 680 /* one readable column */
@@ -33,7 +33,7 @@
 
 static HWND g_main, g_view;
 static HFONT g_title, g_bold, g_small;
-static Prefs g_prefs = {14, 4, 1, 1, 1, THEME_DARK, 1, 0, ENGINE_GOOGLE};
+static Prefs g_prefs = {14, 4, 1, 1, 1, THEME_DARK, 1, 0, ENGINE_GOOGLE, 1};
 static RECT g_cards[6], g_rows[ROWS];
 static int g_hot = -1, g_scroll, g_content;
 static int g_target;      /* where the scroll is gliding to */
@@ -255,6 +255,7 @@ void Settings_Load(void)
     g_prefs.caretLine = Read(path, L"caretLine", 1) != 0;
     g_prefs.trimOnSave = Read(path, L"trimOnSave", 1) != 0;
     g_prefs.wordWrap = Read(path, L"wordWrap", 0) != 0;
+    g_prefs.confirmOverwrite = Read(path, L"confirmOverwrite", 1) != 0;
     g_prefs.theme = Read(path, L"theme", THEME_DARK);
     if (g_prefs.theme < THEME_LIGHT || g_prefs.theme > THEME_MODERN)
         g_prefs.theme = THEME_DARK;
@@ -274,6 +275,7 @@ static void Save(void)
     Write(path, L"caretLine", g_prefs.caretLine);
     Write(path, L"trimOnSave", g_prefs.trimOnSave);
     Write(path, L"wordWrap", g_prefs.wordWrap);
+    Write(path, L"confirmOverwrite", g_prefs.confirmOverwrite);
     Write(path, L"theme", g_prefs.theme);
     Write(path, L"engine", g_prefs.engine);
 }
@@ -413,7 +415,7 @@ static COLORREF Blend(COLORREF a, COLORREF b, float t)
 static int *Flag(int i)
 {
     int *flags[] = {&g_prefs.lineNumbers, &g_prefs.caretLine, &g_prefs.minimap, &g_prefs.trimOnSave,
-                    &g_prefs.wordWrap};
+                    &g_prefs.wordWrap, &g_prefs.confirmOverwrite};
     return flags[i - 2];
 }
 
@@ -559,11 +561,12 @@ static void Draw(HDC dc, RECT all)
 {
     static const wchar_t *names[ROWS] = {L"文字の大きさ", L"タブの幅", L"行番号", L"現在の行を強調",
                                          L"ミニマップ", L"行末の空白を削除",
-                                         L"行の折り返し"};
+                                         L"行の折り返し", L"上書き前に確認"};
     static const wchar_t *notes[ROWS] = {L"エディターの文字サイズ", L"インデントの空白の数",
                                          L"左側に番号を表示する", L"カーソルのある行に色を付ける",
                                          L"右側に全体の縮図を表示する", L"保存するときに整える",
-                                         L"長い行を画面の幅で折り返す"};
+                                         L"長い行を画面の幅で折り返す",
+                                         L"ドロップで置き換える前に聞く"};
     static const wchar_t *heads[4] = {L"エディター", L"表示と保存", L"プレビュー", L"テーマ"};
     RECT r;
     HGDIOBJ oldFont;
@@ -911,6 +914,14 @@ void Settings_ToggleWrap(void)
 {
     g_prefs.wordWrap = !g_prefs.wordWrap;
     g_knob[6] = (float)g_prefs.wordWrap;
+    Save();
+    Redraw();
+}
+
+void Settings_StopOverwriteConfirm(void)
+{
+    g_prefs.confirmOverwrite = 0;
+    g_knob[7] = 0;
     Save();
     Redraw();
 }
